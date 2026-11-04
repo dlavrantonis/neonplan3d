@@ -2,7 +2,7 @@
 // a small, versioned interface. A module is an ES module whose default export is a `NeonModule`; the backend
 // checked its signature and binding like a furniture pack's, so what runs here is what we signed.
 
-import type { Building, OutdoorArea, PoolPipe, PoolPort, Vec2 } from "./model.ts";
+import type { Building, Floor, Furniture, OutdoorArea, PoolPipe, PoolPort, Room, Vec2 } from "./model.ts";
 import type { PipePlanner } from "./pipe-planner.ts";
 import type { HomeAssistant } from "./types.ts";
 
@@ -60,6 +60,8 @@ export interface SpokenAlert {
   entity: string;
   /** The sensor's name as Home Assistant has it. */
   name: string;
+  /** A module's warning in its own words (the house's own kinds carry none). */
+  text?: string;
   room: string | null;
   floorId: string | null;
   roomId: string | null;
@@ -152,10 +154,40 @@ export interface ModuleHost {
   newId?(prefix: string): string;
   /** Where a pool's water stands and where its floor lies (floor coordinates), null for an area that is no pool. */
   waterLevel?(floorId: string, areaId: string): { y: number; floorY: number | null } | null;
+  /** The height of the ground at a point outside (floor coordinates: a lawn's surface, the terrain), 0 without one. */
+  groundAt?(floorId: string, x: number, z: number): number;
   /** Something the view should show again (a module keeps state of its own, e.g. a target just set). */
   refresh?(): void;
   /** Lays pipes the way the editor's wall view does: walls, node positions, connections through holes (host geometry). */
   plan?: PipePlanner;
+
+  // --- talking to the people in the house (the 3D view's host has them) ---
+  /** Listens once with the host's microphone and Assist's speech-to-text; the words, or null (no microphone, nothing said). */
+  listen?(onListening?: () => void): Promise<string | null>;
+  /** A short note at the bottom of the view ("Durchsage an Kinderzimmer gesendet"). */
+  notify?(text: string): void;
+  /** The rooms someone is in right now: located people, and presence or motion sensors of the room's area. */
+  occupied?(): { floorId: string; roomId: string }[];
+  /** The media players of the plan (placed as a device or linked to a piece of furniture), each with its room. */
+  /** The plan's speakers; `at` where it stands (floor x, z) and `top` its height above the floor (m). */
+  speakers?(): { entity: string; name: string; floorId: string; roomId: string | null; furnitureId?: string; at?: [number, number]; top?: number }[];
+}
+
+/**
+ * A sheet a module opens over the 3D view – from a room's panel or from the ⭐ menu: a choice at the top, quick
+ * choices as chips, a line to type (with the microphone), a few lines of text. The host draws it in its own look
+ * and closes it after a chip or a sent line.
+ */
+export interface ModuleSheet {
+  id: string;
+  /** An emoji or a short symbol shown on the button that opens it. */
+  icon: string;
+  title: string;
+  /** A choice at the top (which rooms: this one, all of them, where someone is). */
+  choice?: { value: string; options: { id: string; label: string }[]; set(v: string): void };
+  chips?: { label: string; onTap(): void | Promise<void> }[];
+  input?: { placeholder: string; button: string; mic?: boolean; onSubmit(text: string): void | Promise<void> };
+  lines?: string[];
 }
 
 /** A piece a module adds to the 3D stage; the host draws it with its own means (a module never touches three.js). */
@@ -182,6 +214,90 @@ export type ScenePiece =
       furnitureId: string;
       color: [number, number, number];
       level: number;
+      /** A band of light round the item at mid height instead of its screen. */
+      band?: boolean;
+      /** Its top plate glows instead (with a thin rim at its top edge): free of a fan or a grille in the middle (#917). */
+      plate?: boolean;
+      /** Layers: light round the item from its foot (`color`) up to its top (this colour) – a tank warm above, cool below. */
+      top?: [number, number, number];
+    }
+  | {
+      /**
+       * A line along points (floor coordinates, y above the floor), drawn like the energy cables: a pipe, a loop in
+       * the ground. Light runs along it from the first point to the last.
+       */
+      kind: "line";
+      floorId: string;
+      points: [number, number, number][];
+      /** One colour, or one per point (the colour runs along the line). */
+      colors: [number, number, number][];
+      /** How fast the light runs, like watts on a cable (0: it rests and glows faintly, 100 slow … 2500 fast). */
+      flow: number;
+      /** Its width against an energy cable's (1 … 3; a pipe is wider). */
+      width?: number;
+      /**
+       * "flow" (default): a glowing cable with comets like the energy cables. "pipe": a solid pipe in its colour with
+       * a dark edge, readable on bright floors, with a soft light running along it while it flows.
+       */
+      look?: "flow" | "pipe";
+      /**
+       * "house": shown only in the house view (hidden while a floor is opened); "floor": only while a floor is opened
+       * (hidden in the house view); "all" (default): always. Applies to the "pipe" look.
+       */
+      views?: "all" | "house" | "floor";
+    }
+  | {
+      /**
+       * A round symbol marker on a piece of furniture, like the device markers (a technical device's symbol). A tap opens
+       * the module's card `card` (unfolds it and flies there), or its sheet `sheet` for a room.
+       */
+      kind: "marker";
+      id: string;
+      floorId: string;
+      /** The item it sits on; without one it stands at `at` (floor coordinates x, z). */
+      furnitureId?: string;
+      at?: Vec2;
+      /** A tap opens this sheet of the module for the room (as the room panel's button does). */
+      sheet?: { roomId: string; id: string };
+      /** A 24 × 24 line icon as an SVG path (stroke drawn); without one the `text` alone shows. */
+      path?: string;
+      /** An emoji as the symbol instead of a line icon (📢). */
+      emoji?: string;
+      /** The short state under the symbol ("heizt", "3,8 kW"). */
+      text?: string;
+      name: string;
+      /** The colour (0..1) of its glow while active. */
+      color?: [number, number, number];
+      active?: boolean;
+      /** The id of the module's card a tap opens. */
+      card?: string;
+      /** Height of the marker above the floor (m; default the item's top, 1.2 without an item). */
+      y?: number;
+    }
+  | {
+      /** A see-through surface over an area (floor coordinates; y above the floor): a tint on a room's floor, soil under a lawn. */
+      kind: "patch";
+      floorId: string;
+      points: Vec2[];
+      y: number;
+      color: [number, number, number];
+      /** 0 (invisible) … 1 (covering). */
+      opacity: number;
+      /** Adds light instead of tinting: the surface glows (a heated floor), drawn like light on the floor. */
+      glow?: boolean;
+    }
+  | {
+      /** A small label floating at a point (floor coordinates): a value and what it is. */
+      kind: "tag";
+      id: string;
+      floorId: string;
+      at: [number, number, number];
+      text: string;
+      sub?: string;
+      /** CSS colour of the value. */
+      color?: string;
+      /** "house": only in the house view; "floor": only while a floor is opened; "all" (default): always. */
+      views?: "all" | "house" | "floor";
     }
   | {
       /** The water in an area's pipes: which pipe carries water now and in what colour (the host draws the pipes). */
@@ -198,6 +314,19 @@ export interface CardRow {
   color?: string;
   /** Where the value sits on its scale (a marker on a bar), 0..100. */
   at?: number;
+  /** A filled bar up to `at` instead of a marker (a tank's temperature). */
+  fill?: boolean;
+  /** Less important: left out on the tablet level and on narrow screens. */
+  minor?: boolean;
+}
+
+/** A small value with its label (a cell of a card's grid, a step of its chain). */
+export interface CardCell {
+  label: string;
+  value: string;
+  color?: string;
+  /** Less important: left out on the tablet level and on narrow screens. */
+  minor?: boolean;
 }
 
 export interface CardButton {
@@ -218,15 +347,27 @@ export interface ModuleCard {
   title: string;
   /** What is live now ("heizt", "Pumpe läuft"); shown in the head. */
   live?: string;
-  /** The big number and its colour, and a smaller line beside it. */
-  main?: { text: string; color?: string; sub?: string };
+  /** The live text's colour (a state in plain words: heating orange, a fault red). */
+  liveColor?: string;
+  /** A state line under the head, larger than the live text: an icon, the state in plain words, since when. */
+  status?: { icon?: string; text: string; since?: string; color?: string };
+  /** The big number and its colour, and a smaller line beside it; `side` a second value beside it (a COP and its grade). */
+  main?: { text: string; color?: string; sub?: string; side?: { text: string; sub?: string; color?: string } };
+  /** A chain of values with arrows between them (source → device → supply / return), and a note under it. */
+  chain?: { items: CardCell[]; note?: string; noteColor?: string };
   rows?: CardRow[];
+  /** Small values in a grid of cells (today's figures). */
+  cells?: CardCell[];
+  /** A highlighted hint (something worth a look). */
+  hint?: { text: string; color?: string };
   /** Plain lines under the rows. */
   lines?: string[];
   /** Groups of chips (ball valves, the six-way valve's positions). */
   chips?: { title: string; items: CardButton[] }[];
   /** The buttons at the bottom (−/+, on/off, open/close …). */
   buttons?: CardButton[];
+  /** A small curve under the rows (the last hours), oldest value first, with a caption. */
+  spark?: { values: number[]; color?: string; label?: string; minor?: boolean };
 }
 
 /** A warning a module raises; the host shows it like its own (banner, pulsing rooms). */
@@ -248,7 +389,9 @@ export type ModuleField =
   | { kind: "entity"; label: string; value: string | null; auto?: string | null; filter(id: string): boolean; set(v: string | null): void }
   | { kind: "select"; label: string; value: string; options: { id: string; label: string }[]; set(v: string): void }
   | { kind: "check"; label: string; value: boolean; set(v: boolean): void }
-  | { kind: "button"; label: string; primary?: boolean; title?: string; onTap(): void };
+  | { kind: "button"; label: string; primary?: boolean; title?: string; onTap(): void }
+  /** A list of lines to edit, one per line (sentences, names). */
+  | { kind: "lines"; label: string; value: string[]; placeholder?: string; set(v: string[]): void };
 
 /** A pool's pipe as the module's flow logic sees it. */
 export interface PipeFlowDevice {
@@ -301,6 +444,16 @@ export interface NeonModule {
   alerts?(host: ModuleHost): ModuleAlert[];
   /** Fields the module adds to an outdoor area's form in the editor (a pool's entities, an assistant). */
   areaFields?(host: ModuleHost, area: OutdoorArea): ModuleField[];
+  /** Fields the module adds to a piece of furniture's form in the editor (a device's entities, a setup assistant). */
+  furnitureFields?(host: ModuleHost, item: Furniture): ModuleField[];
+  /** The module's own settings (the editor's module dialog and the 3D view's ⚙ menu show them under its name). */
+  settings?(host: ModuleHost): ModuleField[];
+  /** Fields the module adds to a room's form in the editor (a room's own speaker …). */
+  roomFields?(host: ModuleHost, room: Room, floor: Floor): ModuleField[];
+  /** Sheets a room's panel offers (a button each). */
+  roomSheets?(host: ModuleHost, place: { floorId: string; roomId: string }): ModuleSheet[];
+  /** Sheets the ⭐ menu offers. */
+  menuSheets?(host: ModuleHost): ModuleSheet[];
   /** The module's knowledge about drawing pipes (the host's pipe tools show only with it). */
   pipes?: PipeRules;
   /** Pool Pro: the pools as the voice modules ask for them. */
@@ -322,7 +475,12 @@ const urls = new Map<string, string>();
 export interface ModulePack {
   id: string;
   release?: number;
-  module?: { api: number; kind: string };
+  module?: { api: number; kind: string; approved?: boolean };
+}
+
+/** A module whose code an admin still has to read and approve (new, or an update waiting beside the running code). */
+export function moduleWaits(pack: { module?: { approved?: boolean }; pending?: unknown }): boolean {
+  return !!pack.module && (pack.module.approved !== true || !!pack.pending);
 }
 
 async function fetchCode(hass: HomeAssistant, packId: string): Promise<{ code: string; release: number; api: number }> {
@@ -354,7 +512,8 @@ async function load(hass: HomeAssistant, pack: ModulePack): Promise<Loaded | nul
  * module never stop the others – a broken module is simply not there.
  */
 export async function syncModules(hass: HomeAssistant, packs: readonly ModulePack[]): Promise<void> {
-  const wanted = new Map(packs.filter((p) => p.module && p.module.api === MODULE_API).map((p) => [p.id, p]));
+  // only code an admin has read and approved runs (HACS review): a module waiting for approval is not loaded
+  const wanted = new Map(packs.filter((p) => p.module && p.module.api === MODULE_API && p.module.approved === true).map((p) => [p.id, p]));
   for (const id of [...loaded.keys()]) if (!wanted.has(id)) loaded.delete(id);
   await Promise.all(
     [...wanted.values()].map((p) => {
@@ -426,6 +585,39 @@ export function moduleWatched(host: ModuleHost): string[] {
 
 export function moduleAreaFields(host: ModuleHost, area: OutdoorArea): ModuleField[] {
   return collect((m) => m.areaFields?.(host, area));
+}
+
+export function moduleFurnitureFields(host: ModuleHost, item: Furniture): ModuleField[] {
+  return collect((m) => m.furnitureFields?.(host, item));
+}
+
+export function moduleRoomFields(host: ModuleHost, room: Room, floor: Floor): ModuleField[] {
+  return collect((m) => m.roomFields?.(host, room, floor));
+}
+
+export function moduleRoomSheets(host: ModuleHost, place: { floorId: string; roomId: string }): ModuleSheet[] {
+  return collect((m) => m.roomSheets?.(host, place));
+}
+
+export function moduleMenuSheets(host: ModuleHost): ModuleSheet[] {
+  return collect((m) => m.menuSheets?.(host));
+}
+
+/** Every loaded module with settings, with its pack id (the 3D view's ⚙ menu lists them). */
+export function modulesWithSettings(): string[] {
+  return [...loaded.values()].filter((m) => !!m.module.settings).map((m) => m.id);
+}
+
+/** The settings of the module loaded from a pack (empty without a module, or one without settings). */
+export function moduleSettings(packId: string, host: ModuleHost): ModuleField[] {
+  const m = loaded.get(packId);
+  if (!m?.module.settings) return [];
+  try {
+    return m.module.settings(host) ?? [];
+  } catch (err) {
+    console.warn(`NeonPlan 3D: module ${m.id} failed`, err);
+    return [];
+  }
 }
 
 export function modulePools(host: ModuleHost): SpokenPool[] {

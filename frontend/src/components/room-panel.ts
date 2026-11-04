@@ -3,12 +3,14 @@
 
 import { css, html, LitElement, nothing, type TemplateResult } from "lit";
 import "./cam-still.ts";
-import { areaEntities, entityName, groupByDevice, isUnavailable, kindOf, roomClimateSensors, roomClimateValue, roomPanelEntities, fromCelsius, tempUnit, type DeviceKind } from "../devices.ts";
+import { areaEntities, coverCalls, coverTiltButtons, entityName, groupByDevice, isUnavailable, kindOf, roomClimateSensors, roomClimateValue, roomPanelEntities, fromCelsius, tempUnit, type DeviceKind } from "../devices.ts";
 import { formatNumber, translate, type I18nKey } from "../i18n.ts";
-import { hasFeature } from "../features.ts";
+import { hasFeature, released } from "../features.ts";
+import { locatedPersons, personsShown } from "../presence.ts";
 import { iconPath } from "../icons.ts";
 import { openMoreInfo, stateText } from "../markers.ts";
 import type { Building, Floor, Room } from "../model.ts";
+import { callCount, cleaningCall, everythingOff } from "../room-actions.ts";
 import { roofWindowsOver } from "../solar.ts";
 import { controls, tokens } from "../styles.ts";
 import type { HassEntity, HomeAssistant } from "../types.ts";
@@ -48,6 +50,7 @@ export class Fp3dRoomPanel extends LitElement {
     floor: { attribute: false },
     building: { attribute: false },
     confirmEntities: { attribute: false },
+    sheets: { attribute: false },
     readOnly: { type: Boolean },
     _showAll: { state: true },
   };
@@ -62,6 +65,8 @@ export class Fp3dRoomPanel extends LitElement {
   declare confirmEntities: Set<string> | null;
   /** Time travel: the panel shows the past and switches nothing. */
   declare readOnly: boolean;
+  /** What modules offer in this room (📢 an announcement …): a button each, a tap fires "sheet-open" with its id. */
+  declare sheets: { id: string; icon: string; title: string }[] | null;
   /** Show the other devices of the area as well (their main entities). */
   private declare _showAll: boolean;
   private memo: { entities: HomeAssistant["entities"]; floor: Floor | null; building: Building | null; room: Room; shown: string[]; more: string[] } | null = null;
@@ -71,6 +76,7 @@ export class Fp3dRoomPanel extends LitElement {
     this.room = null;
     this.floor = null;
     this.building = null;
+    this.sheets = null;
     this.readOnly = false;
     this._showAll = false;
   }
@@ -82,6 +88,21 @@ export class Fp3dRoomPanel extends LitElement {
   private call(domain: string, service: string, data: Record<string, unknown>): void {
     if (this.readOnly) return;
     void this.hass.callService(domain, service, data);
+  }
+
+  /** One tap for the whole room: the robot vacuum sent there, everything switched off (with how many). */
+  private renderRoomActions(room: Room) {
+    if (this.readOnly) return nothing;
+    const clean = cleaningCall(this.hass, room);
+    const off = this.floor ? everythingOff(this.hass, this.floor, room) : [];
+    if (!clean && !off.length) return nothing;
+    const run = (calls: { domain: string; service: string; data: Record<string, unknown> }[]) => calls.forEach((c) => this.call(c.domain, c.service, c.data));
+    return html`<div class="fp3d-rp-sheets">
+      ${clean ? html`<button class="fp3d-rp-sheet" @click=${() => run([clean])}><span aria-hidden="true">🧹</span>${this.t("panel_clean")}</button>` : nothing}
+      ${off.length
+        ? html`<button class="fp3d-rp-sheet" @click=${() => run(off)}><span aria-hidden="true">⏻</span>${this.t("panel_everything_off", { n: callCount(off) })}</button>`
+        : nothing}
+    </div>`;
   }
 
   private get areaName(): string | undefined {
@@ -117,6 +138,16 @@ export class Fp3dRoomPanel extends LitElement {
     ></button>`;
   }
 
+  /** Who is in the room now (locating), as a short line under the name. */
+  private renderHere(room: Room) {
+    if (!this.building || !released("locate") || !personsShown(this.building)) return nothing;
+    const here = locatedPersons(this.hass, this.building).filter((p) => p.roomId === room.id);
+    if (!here.length) return nothing;
+    return html`<p class="fp3d-rp-facts fp3d-rp-here">
+      ${here.map((p, i) => html`${i ? ", " : ""}<span style="color:${p.color}">●</span> ${p.name}`)}
+    </p>`;
+  }
+
   protected render() {
     const room = this.room;
     if (!room || !this.hass) return nothing;
@@ -137,7 +168,12 @@ export class Fp3dRoomPanel extends LitElement {
     const extra = groupByDevice(this.hass, more).map((g) => g.primary);
     const hiddenCount = extra.length;
     const ids = this._showAll ? [...shown, ...extra] : shown;
-    const by = (kinds: DeviceKind[]) => ids.filter((id) => kinds.includes(kindOf(id)!)).map((id) => this.hass.states[id]);
+    // an entity placed in the plan but since removed from Home Assistant has no state: left out (the panel threw)
+    const by = (kinds: DeviceKind[]) =>
+      ids
+        .filter((id) => kinds.includes(kindOf(id)!))
+        .map((id) => this.hass.states[id])
+        .filter((st): st is NonNullable<typeof st> => !!st);
     const lights = by(["light"]);
     const covers = by(["cover"]);
     const climates = by(["climate"]);
@@ -153,7 +189,18 @@ export class Fp3dRoomPanel extends LitElement {
         <div>
           <h2>${room.name}</h2>
           ${facts.length ? html`<p class="fp3d-rp-facts">${facts.join(" · ")}</p>` : nothing}
+          ${this.renderHere(room)}
+          ${this.renderRoomActions(room)}
           ${this.readOnly ? html`<p class="fp3d-rp-facts fp3d-rp-ro-note">⏪ ${this.t("tt_readonly")}</p>` : nothing}
+          ${this.sheets?.length && !this.readOnly
+            ? html`<div class="fp3d-rp-sheets">
+                ${this.sheets.map(
+                  (sh) => html`<button class="fp3d-rp-sheet" @click=${() => this.dispatchEvent(new CustomEvent("sheet-open", { detail: { id: sh.id }, bubbles: true, composed: true }))}>
+                    <span aria-hidden="true">${sh.icon}</span>${sh.title}
+                  </button>`,
+                )}
+              </div>`
+            : nothing}
         </div>
         <button class="fp3d-rp-close" aria-label=${this.t("close")} @click=${() => this.fire("close")}>
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
@@ -185,9 +232,9 @@ export class Fp3dRoomPanel extends LitElement {
               "panel_covers",
               covers.map((st) => this.coverRow(st)),
               covers.length > 1
-                ? html`<button class="fp3d-btn fp3d-rp-small" @click=${() => this.call("cover", "open_cover", { entity_id: covers.filter((c) => !isUnavailable(c)).map((c) => c.entity_id) })}>
+                ? html`<button class="fp3d-btn fp3d-rp-small" @click=${() => this.covers(covers, "open")}>
                       ${this.t("panel_all_open")}</button
-                    ><button class="fp3d-btn fp3d-rp-small" @click=${() => this.call("cover", "close_cover", { entity_id: covers.filter((c) => !isUnavailable(c)).map((c) => c.entity_id) })}>
+                    ><button class="fp3d-btn fp3d-rp-small" @click=${() => this.covers(covers, "close")}>
                       ${this.t("panel_all_close")}
                     </button>`
                 : nothing,
@@ -307,6 +354,12 @@ export class Fp3dRoomPanel extends LitElement {
     </div>`;
   }
 
+  /** Open, close or stop covers the way each can: slat-only blinds by their tilt (#920). */
+  private covers(list: HassEntity[], what: "open" | "close" | "stop"): void {
+    const ids = list.filter((c) => !isUnavailable(c)).map((c) => c.entity_id);
+    for (const c of coverCalls(this.hass, ids, what)) this.call("cover", c.service, c.data);
+  }
+
   private coverRow(st: HassEntity) {
     const a = st.attributes;
     const features = (a.supported_features as number | undefined) ?? 0;
@@ -317,11 +370,11 @@ export class Fp3dRoomPanel extends LitElement {
       ${this.nameButton(id)}
       <span class="fp3d-rp-state">${this.stateOf(st)}</span>
       <div class="fp3d-rp-buttons">
-        <button class="fp3d-btn fp3d-rp-small" ?disabled=${na} @click=${() => this.askFor(id) && this.call("cover", "open_cover", { entity_id: id })}>${this.t("cover_open")}</button>
-        ${features & COVER_STOP
-          ? html`<button class="fp3d-btn fp3d-rp-small" ?disabled=${na} @click=${() => this.call("cover", "stop_cover", { entity_id: id })}>${this.t("cover_stop")}</button>`
+        <button class="fp3d-btn fp3d-rp-small" ?disabled=${na} @click=${() => this.askFor(id) && this.covers([st], "open")}>${this.t("cover_open")}</button>
+        ${features & COVER_STOP || (features & 64 && !(features & 3))
+          ? html`<button class="fp3d-btn fp3d-rp-small" ?disabled=${na} @click=${() => this.covers([st], "stop")}>${this.t("cover_stop")}</button>`
           : nothing}
-        <button class="fp3d-btn fp3d-rp-small" ?disabled=${na} @click=${() => this.askFor(id) && this.call("cover", "close_cover", { entity_id: id })}>${this.t("cover_close")}</button>
+        <button class="fp3d-btn fp3d-rp-small" ?disabled=${na} @click=${() => this.askFor(id) && this.covers([st], "close")}>${this.t("cover_close")}</button>
       </div>
       ${features & COVER_SET_POSITION && typeof a.current_position === "number"
         ? html`<label class="fp3d-rp-slider"
@@ -346,7 +399,7 @@ export class Fp3dRoomPanel extends LitElement {
               .value=${String(a.current_tilt_position)}
               @change=${(e: Event) => this.call("cover", "set_cover_tilt_position", { entity_id: id, tilt_position: Number((e.target as HTMLInputElement).value) })}
           /></label>`
-        : features & 48
+        : coverTiltButtons(this.hass?.states[id])
           ? html`<div class="fp3d-rp-buttons">
               ${features & 16 ? html`<button class="fp3d-btn fp3d-rp-small" ?disabled=${na} @click=${() => this.call("cover", "open_cover_tilt", { entity_id: id })}>${this.t("cover_tilt_open")}</button>` : nothing}
               ${features & 32 ? html`<button class="fp3d-btn fp3d-rp-small" ?disabled=${na} @click=${() => this.call("cover", "close_cover_tilt", { entity_id: id })}>${this.t("cover_tilt_close")}</button>` : nothing}
@@ -526,6 +579,29 @@ export class Fp3dRoomPanel extends LitElement {
       .fp3d-rp-head > div {
         flex: 1;
         min-width: 0;
+      }
+      .fp3d-rp-sheets {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 8px;
+      }
+      .fp3d-rp-sheet {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-height: 32px;
+        padding: 0 12px;
+        border-radius: 999px;
+        border: 1px solid var(--fp3d-line);
+        background: color-mix(in srgb, var(--fp3d-accent, #37e0ff) 12%, transparent);
+        color: inherit;
+        font: inherit;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      .fp3d-rp-sheet:hover {
+        border-color: var(--fp3d-accent, #37e0ff);
       }
       h2 {
         margin: 0;

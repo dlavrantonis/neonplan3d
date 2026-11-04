@@ -12,8 +12,8 @@
 
 import { Color, type BufferGeometry } from "three";
 import type { Floor, Opening, Room, SolarField, Vec2 } from "../model.ts";
-import { furnitureFootprint, isLamp, pointInPolygon, polygonArea, STAIR_TYPES } from "../model.ts";
-import { generateWalls, locateOpening, openingHost, slopeTop, type Wall } from "../geometry/walls.ts";
+import { furnitureFootprint, GANG_TYPES, isLamp, pointInPolygon, polygonArea, STAIR_TYPES } from "../model.ts";
+import { freeWallRoomLeft, generateWalls, locateOpening, openingHost, placeWallPlate, slopeTop, wallContinuation, type Wall } from "../geometry/walls.ts";
 import { clipConvex, isConvex } from "../geometry/area.ts";
 import { holeInRoom, insetHole, mergeHoles } from "../geometry/holes.ts";
 import { pushFurniture } from "./furniture.ts";
@@ -93,6 +93,11 @@ export interface FloorGeometry {
 }
 
 export const SLAB = 0.2;
+/**
+ * A wall ends under a roof at its underside, but never lower than 5 cm: where the underside lies this far below
+ * the floor, even that stub would show above the roof's top face (0.14 m slab), so the wall is left out there.
+ */
+const BURIED = -0.06;
 /** How far the slab under a doorway stays below the floor. */
 const DOORWAY_DROP = 0.01;
 const BUCKETS = 8;
@@ -106,6 +111,8 @@ interface Span {
   sill: number;
   top: number;
   info: OpeningInfo;
+  /** The part of an opening reaching into the next wall across a transition (#624): cuts it, draws no frame lines. */
+  cont?: boolean;
 }
 
 export function buildFloorGeometry(
@@ -127,6 +134,37 @@ export function buildFloorGeometry(
     const own = wall?.slope ? Math.min(H, slopeTop(wall.slope, x, z)) : H;
     const r = roofUnder ? roofUnder(x, z) : null;
     return r === null ? own : Math.max(0.05, Math.min(own, r));
+  };
+  // a wall under a roof that lies below this floor's own level there (the corner of a room beside a hip, #638):
+  // even the shortest stub would stand out above the roof's top face, so nothing is built there
+  const buried = (x: number, z: number): boolean => {
+    const r = roofUnder ? roofUnder(x, z) : null;
+    return r !== null && r < BURIED;
+  };
+  // the part of a wall step the roof leaves standing: a wall along the eaves of a high attic floor can run under
+  // the slope across its thickness – the outer face below the roof's top, the inner face above – and its outer
+  // edge stood out of the roof as a step along the whole length (#855); the footprint ends where the roof's
+  // underside passes the buried depth (the roof is one plane over a step, so the line between is straight)
+  const unburied = (poly: Vec2[]): Vec2[] => {
+    if (!roofUnder) return poly;
+    const depth = poly.map(([x, z]) => {
+      const r = roofUnder(x, z);
+      return r === null ? Infinity : r - BURIED;
+    });
+    if (depth.every((d) => d >= 0)) return poly;
+    if (depth.every((d) => d < 0)) return [];
+    const out: Vec2[] = [];
+    for (let i = 0; i < poly.length; i++) {
+      const j = (i + 1) % poly.length;
+      const [p, q] = [poly[i], poly[j]];
+      const [dp, dq] = [depth[i], depth[j]];
+      if (dp >= 0) out.push(p);
+      if (dp >= 0 !== dq >= 0 && Number.isFinite(dp) && Number.isFinite(dq)) {
+        const k = dp / (dp - dq);
+        out.push([p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k]);
+      }
+    }
+    return out;
   };
   // the lowest wall top along a stretch of a wall (sampled), for openings and the top edge line
   const lowestTop = (a: Vec2, ax: Vec2, s0: number, s1: number, H: number, wall?: Wall): number => {
@@ -154,10 +192,13 @@ export function buildFloorGeometry(
     // an opening across a room line is cut in every room it covers: here, the part inside this room (#353)
     // the openings are clipped one by one and only then merged: an opening joined with the stairs' own hole before
     // (overlapping, no longer convex) and reaching past the room was not cut at all (#375)
+    // one only within a few centimetres of the edge is clipped as well when it can be: a corner just past the room
+    // line (stairs below reaching 2.5 cm beyond the wall's face) crossed the floor's outline, and the floor was not
+    // cut at all (#813)
     const parts = holes.flatMap((h) => {
-      if (holeInRoom(h, poly)) return [h];
+      if (holeInRoom(h, poly) && (!isConvex(h) || holeInRoom(h, poly, 0.002))) return [h];
       if (!isConvex(h)) return [];
-      const part = clipConvex(poly, h);
+      const part = dropRepeats(clipConvex(poly, h));
       return part.length >= 3 && Math.abs(polygonArea(part)) > 0.01 ? [ccw(part)] : [];
     });
     const inside = mergeHoles(parts).map((h) => insetHole(ccw(h), 0.003));
@@ -198,14 +239,24 @@ export function buildFloorGeometry(
   const bucketIndex = new Map<string, number>();
   const buckets: (Vec2 | null)[] = [];
   const wallBucket = new Map<Wall, number>();
+  // free walls drawn as outer walls (rooms on one side only): their room side, so they turn to glass and carry
+  // blinds outside like the room's own outer walls (#542)
+  const freeOuter = new Map<Wall, boolean>();
+  for (const wall of walls) {
+    if (!wall.free) continue;
+    const left = freeWallRoomLeft(wall, floor.rooms);
+    if (left !== null) freeOuter.set(wall, left);
+  }
   for (const wall of walls) {
     let key = "interior";
     let normal: Vec2 | null = null;
-    if (wall.exterior) {
+    const freeLeft = freeOuter.get(wall);
+    if (wall.exterior || freeLeft !== undefined) {
       const dx = wall.b[0] - wall.a[0];
       const dz = wall.b[1] - wall.a[1];
       const l = Math.hypot(dx, dz) || 1;
-      const out: Vec2 = [dz / l, -dx / l]; // right normal: away from the room
+      const k = freeLeft === false ? -1 : 1;
+      const out: Vec2 = [(k * dz) / l, (-k * dx) / l]; // right normal: away from the room
       const sector = ((Math.round((Math.atan2(out[1], out[0]) / (2 * Math.PI)) * BUCKETS) % BUCKETS) + BUCKETS) % BUCKETS;
       key = `s${sector}`;
       const ang = (sector / BUCKETS) * 2 * Math.PI;
@@ -230,12 +281,21 @@ export function buildFloorGeometry(
     const { wall, s } = hit;
     const ax: Vec2 = unit([wall.b[0] - wall.a[0], wall.b[1] - wall.a[1]]);
     const len = Math.hypot(wall.b[0] - wall.a[0], wall.b[1] - wall.a[1]);
-    const width = Math.min(o.width, len);
-    const s0 = Math.max(0, Math.min(len - width, s - width / 2));
-    // in a free wall the "room" side is the left of the wall as drawn; an outer wall has its room on the left, whatever
+    // across a transition without a wall the opening may reach into the wall carrying on in line (#624)
+    const prev = s - o.width / 2 < -1e-6 ? wallContinuation(walls, wall, false) : null;
+    const next = s + o.width / 2 > len + 1e-6 ? wallContinuation(walls, wall, true) : null;
+    const lenOf = (w: Wall | null) => (w ? Math.hypot(w.b[0] - w.a[0], w.b[1] - w.a[1]) : 0);
+    const lo = -lenOf(prev);
+    const hi = len + lenOf(next);
+    const width = Math.min(o.width, hi - lo);
+    const s0 = Math.max(lo, Math.min(hi - width, s - width / 2));
+    // in a free wall the "room" side is the side with the rooms, else the left of the wall as drawn; an outer wall has its room on the left, whatever
     // room the opening was given (a window filed under the neighbouring room had its blind inside, #542)
     const hp = host.room.points;
-    const roomLeft = wall.free ? ax[0] * (hp[1][0] - hp[0][0]) + ax[1] * (hp[1][1] - hp[0][1]) > 0 : wall.exterior || wall.roomLeft === o.room_id;
+    const freeLeft = freeOuter.get(wall);
+    const roomLeft = wall.free
+      ? (freeLeft ?? ax[0] * (hp[1][0] - hp[0][0]) + ax[1] * (hp[1][1] - hp[0][1]) > 0)
+      : wall.exterior || wall.roomLeft === o.room_id;
     const nLeft: Vec2 = [-ax[1], ax[0]];
     const toRoom: Vec2 = roomLeft ? nLeft : [-nLeft[0], -nLeft[1]];
     const top = Math.min(lowestTop(wall.a, ax, s0, s0 + width, wallHeight(wall, floor.height), wall) - 0.02, o.sill + o.height);
@@ -255,12 +315,23 @@ export function buildFloorGeometry(
       sill,
       top,
       hingeAtStart: (o.hinge === "left") === startIsLeft,
-      exterior: wall.exterior,
+      exterior: wall.exterior || freeLeft !== undefined,
     };
     openings.push(info);
     let list = spans.get(wall);
     if (!list) spans.set(wall, (list = []));
     list.push({ s0, s1: s0 + width, sill, top, info });
+    for (const w of [prev, next]) {
+      if (!w) continue;
+      // the same stretch in the next wall's own measure
+      const t = (k: number) => (wall.a[0] + ax[0] * k - w.a[0]) * ax[0] + (wall.a[1] + ax[1] * k - w.a[1]) * ax[1];
+      const c0 = Math.max(0, t(s0));
+      const c1 = Math.min(lenOf(w), t(s0 + width));
+      if (c1 - c0 < 1e-4) continue;
+      let more = spans.get(w);
+      if (!more) spans.set(w, (more = []));
+      more.push({ s0: c0, s1: c1, sill, top, info, cont: true });
+    }
   }
 
   // ---------------------------------------------------------------- wall solids
@@ -305,8 +376,47 @@ export function buildFloorGeometry(
         })
       : pieces.map((piece) => ({ ...piece, inner0: false, inner1: false }));
     const tOf = (p: Vec2) => (p[0] - wall.a[0]) * ax[0] + (p[1] - wall.a[1]) * ax[1];
-    for (const piece of steps) {
+    // a step partly over a roof below the floor is cut finer, and the buried bits are left out (#638)
+    const fine = (piece: (typeof steps)[number]): (typeof steps)[number][] => {
+      if (!roofUnder) return [piece];
       const poly = clipAlong(wall.footprint, wall.a, ax, piece.t0, piece.t1);
+      const hits = poly.filter(([x, z]) => buried(x, z)).length;
+      if (hits === 0) return [piece];
+      if (hits === poly.length) return [];
+      const t0 = Math.max(piece.t0, -0.5);
+      const t1 = Math.min(piece.t1, len + 0.5);
+      const n = Math.max(1, Math.ceil((t1 - t0) / 0.05));
+      return Array.from({ length: n }, (_, i) => ({
+        t0: i === 0 ? piece.t0 : t0 + ((t1 - t0) * i) / n,
+        t1: i === n - 1 ? piece.t1 : t0 + ((t1 - t0) * (i + 1)) / n,
+        ranges: piece.ranges,
+        inner0: i > 0 || piece.inner0,
+        inner1: i < n - 1 || piece.inner1,
+      })).filter((st) => !clipAlong(wall.footprint, wall.a, ax, st.t0, st.t1).every(([x, z]) => buried(x, z)));
+    };
+    // a step whose top crosses the cut height is split where it does: built whole, the part above the cut was
+    // left out and the part below ended on a straight line from its low corner to the cut – a notch in the
+    // slope (#821)
+    const crossing = (piece: (typeof steps)[number]): (typeof steps)[number][] => {
+      const topOn = (t: number) => topAt(wall.a[0] + ax[0] * t, wall.a[1] + ax[1] * t, H, wall);
+      let lo = Math.max(piece.t0, 0);
+      let hi = Math.min(piece.t1, len);
+      if (hi - lo < 0.01 || (topOn(lo) - cut) * (topOn(hi) - cut) >= 0) return [piece];
+      const rising = topOn(hi) > cut;
+      for (let i = 0; i < 24; i++) {
+        const mid = (lo + hi) / 2;
+        if (topOn(mid) > cut === rising) hi = mid;
+        else lo = mid;
+      }
+      // the split lies on the high side, so the upper step's lowest top is never below the cut
+      const t = rising ? hi : lo;
+      return [
+        { ...piece, t1: t, inner1: true },
+        { ...piece, t0: t, inner0: true },
+      ];
+    };
+    for (const piece of underRoof ? steps.flatMap(fine).flatMap(crossing) : steps) {
+      const poly = underRoof ? unburied(clipAlong(wall.footprint, wall.a, ax, piece.t0, piece.t1)) : clipAlong(wall.footprint, wall.a, ax, piece.t0, piece.t1);
       if (poly.length < 3) continue;
       // the faces between two steps of one piece are inside the wall: left out, or they show as stripes
       // through the see-through walls (D180)
@@ -326,7 +436,7 @@ export function buildFloorGeometry(
           const capped = sloped && roofTop < cut ? (x: number, z: number) => Math.min(cut, topOf(x, z)) : Math.min(y1, cut);
           pushPrism(wallBuf, poly, y0, capped, NEON.wall, NEON.wallTop, { aoFrom: 0, bottom: lintel, fold: LOWER_OFFSET + b, topFold, skipSide });
         }
-        if (y1 > cut + 1e-6 && roofTop > cut + 1e-6) pushPrism(wallBuf, poly, Math.max(y0, cut), sloped ? topOf : y1, NEON.wall, NEON.wallTop, { aoFrom: 0, fold: b, bottom: lintel && y0 >= cut, skipSide });
+        if (y1 > cut + 1e-6 && roofTop > cut - 1e-6) pushPrism(wallBuf, poly, Math.max(y0, cut), sloped ? topOf : y1, NEON.wall, NEON.wallTop, { aoFrom: 0, fold: b, bottom: lintel && y0 >= cut, skipSide });
       }
     }
   }
@@ -357,17 +467,40 @@ export function buildFloorGeometry(
       for (let i = 0; i < n; i++) {
         const a: Vec2 = [p[0] + ((q[0] - p[0]) * i) / n, p[1] + ((q[1] - p[1]) * i) / n];
         const c: Vec2 = [p[0] + ((q[0] - p[0]) * (i + 1)) / n, p[1] + ((q[1] - p[1]) * (i + 1)) / n];
+        if (buried(a[0], a[1]) && buried(c[0], c[1])) continue;
         const ya = topAt(a[0], a[1], H, e.wall);
         const yc = topAt(c[0], c[1], H, e.wall);
         lines.seg([a[0], ya, a[1]], [c[0], yc, c[1]], EDGE_TOP, Math.max(ya, yc) <= cut + 1e-6 ? LOWER_OFFSET + b : b);
       }
     }
   }
+  const topOfWall = (w: Wall, p: Vec2) => topAt(p[0], p[1], wallHeight(w, floor.height), w);
   for (const c of outline.corners) {
-    const H = topAt(c.p[0], c.p[1], wallHeight(c.wall, floor.height), c.wall);
-    lines.segSplit([c.p[0], 0.004, c.p[1]], [c.p[0], H, c.p[1]], EDGE_SOFT, Math.min(cut, H), wallBucket.get(c.wall)!);
+    if (buried(c.p[0], c.p[1])) continue;
+    // the corner line reaches up to the tallest wall meeting there, not to whichever came first (#417)
+    const tall = c.walls.reduce((m, w) => (topOfWall(w, c.p) > topOfWall(m, c.p) + 1e-6 ? w : m), c.wall);
+    const H = topAt(c.p[0], c.p[1], wallHeight(tall, floor.height), tall);
+    lines.segSplit([c.p[0], 0.004, c.p[1]], [c.p[0], H, c.p[1]], EDGE_SOFT, Math.min(cut, H), wallBucket.get(tall)!);
   }
-  for (const list of spans.values()) for (const sp of list) pushOpeningLines(lines, sp, cut);
+  // a joint between walls of different heights: the taller wall's end stands free above the lower one, so
+  // its top edge runs across the joint and its edges come down to the lower wall's top (#417)
+  for (const j of outline.joints) {
+    const [lo, hi] = j.walls;
+    const ya = [topOfWall(lo, j.a), topOfWall(hi, j.a)];
+    const yb = [topOfWall(lo, j.b), topOfWall(hi, j.b)];
+    if (Math.abs(ya[0] - ya[1]) < 0.01 && Math.abs(yb[0] - yb[1]) < 0.01) continue;
+    const tall = ya[1] + yb[1] >= ya[0] + yb[0] ? hi : lo;
+    const b = wallBucket.get(tall)!;
+    const ha = Math.max(...ya);
+    const hb = Math.max(...yb);
+    lines.seg([j.a[0], ha, j.a[1]], [j.b[0], hb, j.b[1]], EDGE_TOP, Math.max(ha, hb) <= cut + 1e-6 ? LOWER_OFFSET + b : b);
+    for (const [p, y] of [[j.a, ya], [j.b, yb]] as const) {
+      const low = Math.min(...y);
+      const high = Math.max(...y);
+      if (high - low > 0.01) lines.segSplit([p[0], low, p[1]], [p[0], high, p[1]], EDGE_SOFT, cut, b);
+    }
+  }
+  for (const list of spans.values()) for (const sp of list) if (!sp.cont) pushOpeningLines(lines, sp, cut);
 
   // ---------------------------------------------------------------- furniture and shadows
   const shadow = buildShadow(outline.edges, floor.rooms, spans);
@@ -377,11 +510,18 @@ export function buildFloorGeometry(
 
   // lamps are drawn live by the viewer (they glow with their light)
   const furnitureTris: FloorGeometry["furnitureTris"] = [];
-  for (const f of floor.furniture) {
-    if (isLamp(f.type)) continue;
+  for (const item of floor.furniture) {
+    if (isLamp(item.type)) continue;
     const start = wallBuf.count;
     const l0 = lines.p.length / 6;
-    const base = mountBase(floor, f);
+    let f = item;
+    let base = mountBase(floor, f);
+    if (GANG_TYPES.has(f.type)) {
+      // a switch or socket dropped into a wall stands on its face, on a low wall below its top (#593)
+      const at = placeWallPlate(walls, f, floor.height, base);
+      f = { ...f, x: at.x, z: at.z };
+      base = at.y;
+    }
     pushFurniture(wallBuf, lines, shadow, f, base);
     // a wardrobe or a stair reaching above the cut height is cut with the walls, so it hides nothing behind it
     if (base + f.h > cut + 0.05) {
@@ -468,8 +608,10 @@ interface OutlineEdge {
 interface Outline {
   /** Edges of the merged wall footprints (joints between walls left out), counter-clockwise per wall. */
   edges: OutlineEdge[];
-  /** Vertices where the outline turns a corner, with a wall they belong to. */
-  corners: { p: Vec2; wall: Wall }[];
+  /** Vertices where the outline turns a corner, with a wall they belong to (and every wall meeting there). */
+  corners: { p: Vec2; wall: Wall; walls: Wall[] }[];
+  /** Edges two walls share (where they are joined), with both walls. */
+  joints: { a: Vec2; b: Vec2; walls: [Wall, Wall] }[];
 }
 
 const r3 = (v: number) => Math.round(v * 1000);
@@ -517,19 +659,26 @@ function splitEdges(poly: Vec2[], points: Vec2[]): [Vec2, Vec2][] {
 export function outlineOf(walls: Wall[], points: Vec2[]): Outline {
   const pieces = walls.map((w) => ({ wall: w, edges: splitEdges(w.footprint, points) }));
   const count = new Map<string, number>();
-  for (const { edges } of pieces) {
+  const owners = new Map<string, { a: Vec2; b: Vec2; walls: Wall[] }>();
+  for (const { wall, edges } of pieces) {
     for (const [a, b] of edges) {
       const k = ekey(a, b);
       count.set(k, (count.get(k) ?? 0) + 1);
+      const o = owners.get(k);
+      if (o) o.walls.push(wall);
+      else owners.set(k, { a, b, walls: [wall] });
     }
   }
+  const joints: Outline["joints"] = [];
+  for (const o of owners.values()) if (o.walls.length === 2 && o.walls[0] !== o.walls[1]) joints.push({ a: o.a, b: o.b, walls: [o.walls[0], o.walls[1]] });
   const edges: OutlineEdge[] = [];
-  const dirs = new Map<string, { p: Vec2; wall: Wall; d: Vec2[] }>();
+  const dirs = new Map<string, { p: Vec2; wall: Wall; walls: Wall[]; d: Vec2[] }>();
   const addDir = (p: Vec2, wall: Wall, d: Vec2) => {
     const k = vkey(p);
     let e = dirs.get(k);
-    if (!e) dirs.set(k, (e = { p, wall, d: [] }));
+    if (!e) dirs.set(k, (e = { p, wall, walls: [], d: [] }));
     e.d.push(d);
+    if (!e.walls.includes(wall)) e.walls.push(wall);
   };
   for (const { wall, edges: list } of pieces) {
     for (const [a, b] of list) {
@@ -543,11 +692,11 @@ export function outlineOf(walls: Wall[], points: Vec2[]): Outline {
     }
   }
   const corners: Outline["corners"] = [];
-  for (const { p, wall, d } of dirs.values()) {
+  for (const { p, wall, walls: at, d } of dirs.values()) {
     // a vertex where the outline just continues straight (e.g. a T-joint seen from outside) is no corner
-    if (d.some((u) => d.some((v) => Math.abs(u[0] * v[1] - u[1] * v[0]) > 0.05))) corners.push({ p, wall });
+    if (d.some((u) => d.some((v) => Math.abs(u[0] * v[1] - u[1] * v[0]) > 0.05))) corners.push({ p, wall, walls: at });
   }
-  return { edges, corners };
+  return { edges, corners, joints };
 }
 
 /** Parts of an outline edge outside the given opening spans (only for edges along the wall axis). */
@@ -633,6 +782,14 @@ export function wallHeight(wall: Wall, floorHeight: number): number {
 function unit(v: Vec2): Vec2 {
   const l = Math.hypot(v[0], v[1]) || 1;
   return [v[0] / l, v[1] / l];
+}
+
+/** A ring without points that repeat the one before (a clipped corner on the clipper's edge): the inset needs real edges. */
+function dropRepeats(points: Vec2[]): Vec2[] {
+  return points.filter((p, i) => {
+    const q = points[(i + points.length - 1) % points.length];
+    return points.length < 2 || Math.hypot(p[0] - q[0], p[1] - q[1]) > 1e-6;
+  });
 }
 
 function ccw(points: Vec2[]): Vec2[] {
