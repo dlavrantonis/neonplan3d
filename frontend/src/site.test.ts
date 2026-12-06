@@ -87,3 +87,43 @@ test("every building keeps its own roof: both become sections, the garden house'
   const none = composeSite(h, [{ id: "pgarten", building: g, site: { on: true, x: 12, y: 8, rot: 90 } }]);
   assert.ok((none.settings.roof.sections ?? []).every((x) => !x.id.startsWith("pgarten:")));
 });
+
+test("a building without rooms brings no roof to the property: sections left from deleted rooms stay out (#986)", () => {
+  // the main plan: rooms deleted, three sections left over; the new plan beside it has one room
+  const h = house();
+  for (const f of h.floors) f.rooms = [];
+  h.settings.roof = { ...h.settings.roof, type: "custom", sections: [{ id: "roof_old", x0: 11, z0: 15, x1: 17, z1: 21, shape: "flat", axis: "z", eave_a: 5.5, eave_b: 5.5, pitch_a: 35, pitch_b: 35, base: 5.5 }] };
+  const g = garden();
+  g.settings.roof = { ...g.settings.roof, type: "flat", pitch: 35, overhang: 0.4 };
+  const b = composeSite(h, [{ id: "pneu", building: g, site: { on: true, x: 0, y: 0, rot: 0 } }]);
+  const secs = b.settings.roof.sections ?? [];
+  assert.ok(!secs.some((x) => x.id === "roof_old"), "the empty main plan's leftover sections");
+  assert.ok(secs.some((x) => x.id.startsWith("pneu:")), "the new plan's own roof");
+});
+
+test("items the plans carry themselves come along, each plan's under its own name", () => {
+  const part = { shape: "box" as const, x: 0, z: 0, w: 1, d: 1, y: 0, h: 1, color: "wood" };
+  const item = (name: string, w: number) => ({ id: "s1", name: { en: name }, size: [w, 1, 1] as [number, number, number], parts: [part] });
+  const main = house();
+  main.settings = { ...main.settings, items: { s1: item("house", 1) } };
+  main.floors[0].furniture = [{ id: "treppe", type: "pack:plan:s1", x: 1, z: 1, rotation: 0 } as never];
+  // the garden house was copied from somewhere: its item has the same id, but is another one
+  const other = garden();
+  other.settings = { ...other.settings, items: { s1: item("garden", 2) } };
+  other.floors[0].furniture.push({ id: "stufen", type: "pack:plan:s1", x: 2, z: 2, rotation: 0 } as never);
+  const b = composeSite(main, [{ id: "pgarten", building: other, site: { on: true, x: 12, y: 8, rot: 0 } }]);
+  const types = Object.fromEntries(b.floors[0].furniture.map((m) => [m.id, m.type]));
+  assert.equal(types.treppe, "pack:plan:s1");
+  assert.equal(types["pgarten:stufen"], "pack:plan:pgarten:s1");
+  assert.equal(types["pgarten:bank"], "workbench");
+  assert.deepEqual(Object.keys(b.settings.items ?? {}), ["s1", "pgarten:s1"]);
+  assert.equal(b.settings.items?.["s1"].name.en, "house");
+  assert.equal(b.settings.items?.["pgarten:s1"].name.en, "garden");
+  // the plans themselves stay as they are
+  assert.deepEqual(Object.keys(main.settings.items ?? {}), ["s1"]);
+  assert.equal(other.floors[0].furniture[1].type, "pack:plan:s1");
+  // a plan not on the property brings nothing; a property without such items has none
+  const off = composeSite(main, [{ id: "pgarten", building: other, site: { on: false, x: 0, y: 0, rot: 0 } }]);
+  assert.deepEqual(Object.keys(off.settings.items ?? {}), ["s1"]);
+  assert.equal(composeSite(house(), [{ id: "pgarten", building: garden(), site: { on: true, x: 12, y: 8, rot: 0 } }]).settings.items, undefined);
+});

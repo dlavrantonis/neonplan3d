@@ -31,6 +31,8 @@ export interface DoorNode {
   /** Points on both sides of the opening, a little into each room. */
   p: [Vec2, Vec2];
   centre: Vec2;
+  /** The opening's id. */
+  id: string;
 }
 
 export class FloorMap {
@@ -73,13 +75,15 @@ export class FloorMap {
         [c[0] - uz * nl, c[1] + ux * nl],
         [c[0] + uz * nr, c[1] - ux * nr],
       ];
-      // an outer door upstairs leads into the air unless a balcony or terrace is drawn there (#766); outer walls
-      // have their room on the left, the outside on the right
-      if (w.exterior && floor.elevation > 0.3 && !(floor.outdoor ?? []).some((a) => a.points.length >= 3 && pointInPolygon(pts[1], a.points))) continue;
+      // an outer door upstairs leads into the air unless a balcony or terrace is drawn there (#766) – or another room
+      // lies behind it: rooms drawn a wall's width apart have "outer" walls between them (#970); outer walls have
+      // their room on the left, the outside on the right
+      const beyond = (areas: readonly { points: Vec2[] }[]) => areas.some((a) => a.points.length >= 3 && pointInPolygon(pts[1], a.points));
+      if (w.exterior && floor.elevation > 0.3 && !beyond(floor.outdoor ?? []) && !beyond(this.rooms)) continue;
       const list = gapsBy.get(w) ?? [];
       list.push([at.s - o.width / 2 + 0.05, at.s + o.width / 2 - 0.05]);
       gapsBy.set(w, list);
-      this.doors.push({ centre: c, p: pts });
+      this.doors.push({ centre: c, p: pts, id: o.id });
     }
     for (const w of this.walls) {
       if (w.height !== undefined && w.height < 0.9) continue;
@@ -235,24 +239,30 @@ export class FloorMap {
     }
     const big = [...this.rooms].sort((p, q) => area(q) - area(p))[0];
     const c = big ? this.freeNear(centroid(big.points)) : ([0, 0] as Vec2);
-    return { p: c, yaw: this.openYaw(c) };
+    return { p: c, yaw: this.openYaw(c, null, big && pointInPolygon(c, big.points) ? big.points : null) };
   }
 
-  /** How far one sees from p in a direction before a wall (up to max metres). */
-  sight(p: Vec2, yaw: number, max = 9): number {
+  /**
+   * How far one sees from p in a direction before a wall (up to max metres). With `within` the look ends where it
+   * leaves that outline: a start that looks across its room, not out of it through a terrace door.
+   */
+  sight(p: Vec2, yaw: number, max = 9, within: Vec2[] | null = null): number {
     const dx = Math.cos(yaw);
     const dz = Math.sin(yaw);
-    for (let d = 0.2; d < max; d += 0.15) if (this.blocked([p[0] + dx * d, p[1] + dz * d], 0.05)) return d;
+    for (let d = 0.2; d < max; d += 0.15) {
+      const q: Vec2 = [p[0] + dx * d, p[1] + dz * d];
+      if (this.blocked(q, 0.05) || (within && !pointInPolygon(q, within))) return d;
+    }
     return max;
   }
 
   /** The direction with the widest view from p (a wish direction counts a little more). */
-  openYaw(p: Vec2, wish: number | null = null): number {
+  openYaw(p: Vec2, wish: number | null = null, within: Vec2[] | null = null): number {
     let best = wish ?? 0;
     let score = -1;
     for (let i = 0; i < 24; i++) {
       const yaw = (i / 24) * Math.PI * 2;
-      let s = this.sight(p, yaw);
+      let s = this.sight(p, yaw, 9, within);
       if (wish !== null) {
         let d = Math.abs(yaw - wish) % (Math.PI * 2);
         if (d > Math.PI) d = Math.PI * 2 - d;

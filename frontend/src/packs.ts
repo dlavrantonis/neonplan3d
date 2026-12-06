@@ -2,12 +2,16 @@
 // furniture has the type "pack:<pack id>:<item id>". Every bundle (main, editor, 3D) keeps its own
 // registry, filled with setPacks() from the packs the backend returns.
 
+import type { PackSlot, PartBind } from "./live-parts.ts";
 import { builtinBase, techBase, ELECTRIC_FURNITURE, FURNITURE_SIZE, LIFT_SPOTS, outdoorGround, pointInPolygon, spotDepth, surfaceHeight, WALL_LAMP_Y, type Floor, type Furniture } from "./model.ts";
 import type { LampModel } from "./viewer/viewer3d.ts";
 
-/** A cooking zone of a pack cooktop: a thin disc lying on the item's top. */
-export function isCooktopZone(p: Pick<PackPart, "shape" | "y" | "h" | "axis">): boolean {
-  return p.shape === "cyl" && (p.axis ?? "y") === "y" && p.y > 0.9 && p.h < 0.02;
+/**
+ * A cooking zone of a pack cooktop: a thin disc lying on the item's top, or one anywhere that is marked `glow` (a hob
+ * in a fitted kitchen whose wall units reach far above it).
+ */
+export function isCooktopZone(p: Pick<PackPart, "shape" | "y" | "h" | "axis" | "glow">): boolean {
+  return p.shape === "cyl" && (p.axis ?? "y") === "y" && (p.y > 0.9 || !!p.glow) && p.h < 0.02;
 }
 
 /** A pack item with a cooktop (a hob unit, a cooker, an island with a hob): its zones glow while it cooks. */
@@ -17,8 +21,17 @@ export function isPackCooktop(type: string): boolean {
 }
 
 export interface PackPart {
-  /** A box, a cylinder, or a loft: a box whose top face is another rectangle (sloped sides). */
-  shape: "box" | "cyl" | "loft";
+  /**
+   * A box, a cylinder, a loft (a box whose top face is another rectangle: sloped sides), or a polygon `pts` pushed
+   * along `axis` (4.0.7: a winder's wedge, a stringer's side view in one piece).
+   */
+  shape: "box" | "cyl" | "loft" | "poly";
+  /**
+   * poly: the outline in the part's own box, each point in fractions of it (-0.5..0.5): along x and z for the axis
+   * "y" (a plate, pushed up from y), x and y for "z" (pushed along z over d), z and y for "x" (pushed along x over w).
+   * Without the shape (an older NeonPlan) the box is drawn.
+   */
+  pts?: [number, number][];
   /** Centre across and in depth (fractions -0.5..0.5 of the item's width and depth, front at +z). */
   x: number;
   z: number;
@@ -28,9 +41,18 @@ export interface PackPart {
   /** Bottom and height in fractions of the item's height. */
   y: number;
   h: number;
-  /** "#rrggbb" or a palette role ("body", "fabric", "wood", …). */
+  /**
+   * "#rrggbb" or a palette role ("body", "fabric", "wood", …; "front" for door and drawer fronts since 3.5, drawn like
+   * "white" until a finish tells fronts and carcass apart, #1177).
+   */
   color: string;
   top?: string;
+  /**
+   * The finish a part follows although its colour is none of that finish's roles (3.5, #1175): it keeps its colour
+   * ("#rrggbb" or a role like "dark") until a placed item gets that finish – a gaming chair's red cover takes the fabric
+   * colour, a table's oak top the wood colour, a track light's dark housing the carcass colour.
+   */
+  finish?: "wood" | "fabric" | "front" | "body";
   /** Outline: true (soft blue), "glow" (cyan like the walls) or "faint". */
   edges?: boolean | "glow" | "faint";
   /** Lamps: shines in the colour and brightness of the linked light. */
@@ -44,12 +66,25 @@ export interface PackPart {
   tz?: number;
   tw?: number;
   td?: number;
-  /** Cylinder axis: upright (y, default) or lying along x or z (wheels, pipes, rollers). */
+  /** Cylinder axis: upright (y, default) or lying along x or z (wheels, pipes, rollers); for a poly the axis it is pushed along. */
   axis?: "x" | "y" | "z";
   /** Turn of the part around its own centre (degrees around the vertical axis). */
   rot?: number;
   /** An Advent candle's flame: drawn only from the n-th Sunday of Advent (1–4) until 6 January. */
   advent?: number;
+  /**
+   * Turns while the item's fan runs (#1084): fan blades around the upright axis ("y", a ceiling fan) or the front axis
+   * ("z", a pedestal fan), about the middle of all the item's turning parts.
+   */
+  spin?: "y" | "z";
+  /** A live part (3.4): moves or lights with the entity linked to one of the item's slots (live-parts.ts). */
+  bind?: PartBind;
+}
+
+/** The axis an item's turning parts (fan blades) turn about, null without such parts. */
+export function packSpinAxis(item: Pick<PackItem, "parts"> | null | undefined): "y" | "z" | null {
+  const p = item?.parts.find((x) => x.spin === "y" || x.spin === "z");
+  return p ? (p.spin as "y" | "z") : null;
 }
 
 /**
@@ -75,7 +110,8 @@ export function adventCandles(day: Date = new Date()): number {
 export type PackSymbol =
   | { shape: "rect"; x: number; z: number; w: number; d: number; fill?: boolean }
   | { shape: "circle"; x: number; z: number; r: number }
-  | { shape: "line"; x1: number; z1: number; x2: number; z2: number };
+  /** `strong`: drawn like the arrow of a built-in stair (a walking line). */
+  | { shape: "line"; x1: number; z1: number; x2: number; z2: number; strong?: boolean };
 
 export interface PackItem {
   id: string;
@@ -93,6 +129,13 @@ export interface PackItem {
   vehicle?: boolean;
   /** Stairs: cuts a stairwell opening into the floor above when it reaches it. */
   hole?: boolean;
+  /**
+   * The openings it cuts instead of its parts' footprints: convex polygons (x, z in metres from the item's centre at
+   * its own `size`, front at +z).
+   */
+  holes?: [number, number][][];
+  /** Its size is set by the module that made it (an item a plan carries itself): the editor does not resize it. */
+  fixed_size?: boolean;
   /** A lamp: how its light spreads. */
   light?: LampModel;
   /** Parts (fractions of the size); a part's `fix` ("w", "d", "h" or several) keeps that measure when the item is resized. */
@@ -105,6 +148,8 @@ export interface PackItem {
   /** Variants of one thing (a table in three lengths) share a family; the variant names the chip, by language. */
   family?: string;
   variant?: Record<string, string>;
+  /** Slots its live parts are tied to (3.4): the editor links an entity to each. */
+  slots?: PackSlot[];
 }
 
 export interface FurniturePack {
@@ -126,11 +171,31 @@ export interface FurniturePack {
   /** A new release of the module code that waits for an admin's approval (the approved one keeps running). */
   pending?: { release: number; size: number; sha: string };
   imported_at?: number;
+  /** A pack of the free trial (4.1): it ends at this ISO time (UTC) and is removed then; bought packs have none. */
+  valid_until?: string | null;
+  /** A preview (a furniture workshop kit in the trial): its module builds and shows but keeps nothing. */
+  preview?: boolean;
 }
 
 let registry: FurniturePack[] = [];
 let items = new Map<string, PackItem>();
 let version = 0;
+/** Items the plans shown carry themselves (made by a module), by who shows the plan; `own` is all of them by type. */
+const planItems = new Map<string, Record<string, PackItem>>();
+let own = new Map<string, PackItem>();
+
+/**
+ * The items a plan carries itself (`settings.items`, made by a module): drawn like pack items under the type
+ * "pack:plan:<id>", so they show on every device, with or without the module. `source` names who shows the plan
+ * (several can be shown at once; of two with the same id the one set last counts). The same object again does
+ * nothing. The packs' version stays: whoever draws a plan draws it again when the plan changes, items included.
+ */
+export function setPlanItems(source: string, set: Record<string, PackItem> | null | undefined): void {
+  if (planItems.get(source) === (set || undefined)) return;
+  planItems.delete(source);
+  if (set) planItems.set(source, set);
+  own = new Map([...planItems.values()].flatMap((s) => Object.entries(s).map(([id, it]) => [packType("plan", id), it] as const)));
+}
 
 export function setPacks(packs: FurniturePack[]): void {
   registry = packs;
@@ -241,11 +306,16 @@ export function packDisplay(type: string): boolean {
 
 export function packItem(type: string): PackItem | undefined {
   if (!isPackType(type)) return undefined;
-  const hit = items.get(type);
+  const hit = items.get(type) ?? own.get(type);
   if (hit) return hit;
   const [, pack, ...rest] = type.split(":");
   const alias = PACK_ALIASES[pack];
   return alias ? items.get(`pack:${alias}:${rest.join(":")}`) : undefined;
+}
+
+/** Whether furniture of this type keeps the size its item gives (no size fields, no resize handles). */
+export function fixedSize(type: string): boolean {
+  return !!packItem(type)?.fixed_size;
 }
 
 /** Default size of any furniture type. */
@@ -303,9 +373,16 @@ const PACK_NAMES_EN: Record<string, string> = {
   pro_weather: "Pro: Weather Outside",
   pro_heat: "Pro: Heat Pro",
   pro_household: "Pro: Household Pro",
+  frames: "Digital Picture Frames",
+  homelab: "Homelab & Workshop",
+  hobby: "Hobby & Music",
+  workshop: "Workshop & Machines",
   announce: "Module: Announcements",
   voice_answers: "Module: The house answers",
   window_watch: "Module: Window watch",
+  leave_check: "Module: Leave check",
+  pro_stairs: "Furniture workshop: Stair kit",
+  pro_kitchen: "Furniture workshop: Kitchen kit",
 };
 
 /** A pack's name in the user's language: our own packs in English outside German, others as they come. */
@@ -319,6 +396,8 @@ export function packName(pack: { id: string; name: string }, language: string): 
   return pack.name.replace(/^Modul:/, "Module:").replace(/^Fun-Pack:/, "Fun Pack:");
 }
 
+const CEILING_GAP = 0.005;
+
 /** Height of the bottom of a pack item, a wall light or an LED strip above the floor (0 for other built-in furniture). */
 export function mountBase(floor: Floor, f: Pick<Furniture, "type" | "x" | "z" | "h"> & { mount_y?: number | null; variant?: string | null }): number {
   const item = packItem(f.type);
@@ -329,14 +408,21 @@ export function mountBase(floor: Floor, f: Pick<Furniture, "type" | "x" | "z" | 
   // wall lights at the usual height, LED strips just under the ceiling
   if (f.type === "lamp_wall") return WALL_LAMP_Y;
   if (LIFT_SPOTS.has(f.type)) return Math.max(0, floor.height - spotDepth(f.type, f.h));
-  if (f.type === "led_strip") return Math.max(0, floor.height - 0.04 - Math.max(0.02, f.h));
+  if (f.type === "led_strip") {
+    // under the ceiling of the room it lies in: in a room with a ceiling of its own, lower than the floor's height,
+    // it hung under the storey's height and floated above that ceiling (#1226)
+    const room = floor.rooms.find((r) => r.points.length >= 3 && pointInPolygon([f.x, f.z], r.points));
+    const ceiling = typeof room?.ceiling_height === "number" && room.ceiling_height > 0 ? room.ceiling_height : floor.height;
+    return Math.max(0, ceiling - 0.04 - Math.max(0.02, f.h));
+  }
   switch (item?.mount) {
     case "surface":
       return groundUnder(floor, f) + surfaceHeight(floor, f.x, f.z, f.h);
     case "wall":
       return item.wall_y ?? 1;
     case "ceiling":
-      return Math.max(0, floor.height - f.h);
+      // 5 mm under the ceiling: flush with it, its top lay in the floor above and showed through it there (#1191)
+      return Math.max(0, floor.height - f.h - CEILING_GAP);
     default:
       // built-in models: where they are drawn by default (a wall cabinet at 1.45 m)
       if (item) return groundUnder(floor, f);

@@ -3,6 +3,7 @@
 // checked its signature and binding like a furniture pack's, so what runs here is what we signed.
 
 import type { Building, Floor, Furniture, OutdoorArea, PoolPipe, PoolPort, Room, Vec2 } from "./model.ts";
+import type { PackItem } from "./packs.ts";
 import type { PipePlanner } from "./pipe-planner.ts";
 import type { HomeAssistant } from "./types.ts";
 
@@ -117,6 +118,8 @@ export interface SpokenOpening {
 /** What a module may ask the host for. */
 export interface ModuleHost {
   api: typeof MODULE_API;
+  /** What the stage can do beyond api 1: 2 = pictures on screen faces, pop-ups, uploaded pictures (NeonPlan 3.0.6). */
+  stage?: number;
   hass(): HomeAssistant;
   building(): Building | null;
   /** The language of the user ("de", "en-GB" …). */
@@ -166,11 +169,63 @@ export interface ModuleHost {
   listen?(onListening?: () => void): Promise<string | null>;
   /** A short note at the bottom of the view ("Durchsage an Kinderzimmer gesendet"). */
   notify?(text: string): void;
+  /** Flies the view to each stop in turn, like a voice answer's tour (a tap ends it); `say` is spoken when `speak` is set. */
+  tour?(stops: NonNullable<VoiceAnswer["tour"]>, speak?: boolean): void;
   /** The rooms someone is in right now: located people, and presence or motion sensors of the room's area. */
   occupied?(): { floorId: string; roomId: string }[];
   /** The media players of the plan (placed as a device or linked to a piece of furniture), each with its room. */
   /** The plan's speakers; `at` where it stands (floor x, z) and `top` its height above the floor (m). */
   speakers?(): { entity: string; name: string; floorId: string; roomId: string | null; furnitureId?: string; at?: [number, number]; top?: number }[];
+
+  // --- pop-ups, pictures and the people (the 3D view's host has them) ---
+  /** Opens one of the module's pop-ups (see `popups`); it closes by itself after `autoCloseMs` (default a minute). */
+  openPopup?(id: string, autoCloseMs?: number): void;
+  closePopup?(): void;
+  /** A stored picture (an id from an `images` field) as a URL the view can show; null while it is still fetched. */
+  imageUrl?(id: string): string | null;
+  /** Where located people stand right now (person entity ids with their room). */
+  people?(): { id: string; floorId: string; roomId: string; roomName: string }[];
+  /** The look of the view: pale (Day) or dark (Neon, Blueprint). */
+  look?(): "light" | "dark";
+  /** The tablet level (weak devices): a module takes it slower. */
+  lowPower?(): boolean;
+  /**
+   * The plan's cameras with where they hang and look: position (floor coordinates), mount height above the floor (m),
+   * heading (degrees, the placement's turn), tilt below the horizon (degrees), opening angle and reach of the wedge,
+   * and their detection sensors with the kind each reports.
+   */
+  cameras?(): PlanCamera[];
+  /**
+   * Asks the user to tap a spot in the 3D view (`hint` shows meanwhile): the point on the opened floor, or null when
+   * cancelled (a tap on the hint, or a minute without a tap). The editor answers at once with the place where it puts
+   * new furniture itself: the middle of the selected room, else of the plan in view, on the floor shown.
+   */
+  pickSpot?(hint: string): Promise<{ floorId: string; x: number; z: number } | null>;
+  /** Shows a piece of furniture to the user (one the module just added): the editor opens its floor and selects it. */
+  select?(furnitureId: string): void;
+  /** Opens one of the module's pages (see `NeonModule.pages`) in the editor's settings. */
+  openPage?(pageId: string): void;
+
+  /**
+   * True when the module's own pack came as a preview (4.1: a furniture workshop kit in the free trial, signed with
+   * `"preview": true`): the module shows what it builds but keeps nothing - no saving, no placing in the plan. Every
+   * host sets it, per module (`if (host.preview) …` in any call that gets the host); missing or false: the full module.
+   * The editor puts a line over a preview module's pages itself ("Preview – saving only with the Supporter Pass").
+   */
+  preview?: boolean;
+}
+
+/**
+ * A page of its own a module adds to the editor's settings, under Extensions (a workshop to build furniture in): its
+ * fields, and beside them an item in 3D that can be turned and looked at from every side while the fields change it.
+ */
+export interface ModulePage {
+  /** Unique among all modules (best the module's id and a name). */
+  id: string;
+  title: string;
+  fields: ModuleField[];
+  /** What stands in the 3D view beside the fields, on a floor of its own; none: no 3D view. */
+  preview?: PackItem | null;
 }
 
 /**
@@ -188,6 +243,34 @@ export interface ModuleSheet {
   chips?: { label: string; onTap(): void | Promise<void> }[];
   input?: { placeholder: string; button: string; mic?: boolean; onSubmit(text: string): void | Promise<void> };
   lines?: string[];
+}
+
+/**
+ * An entry a module offers in the editor's furniture library: a card in the section `kind` (a section of the
+ * library: "stairs", "lamp" …) with the picture of the furniture type `picture`; a tap runs `onTap` instead of
+ * placing a piece of furniture.
+ */
+export interface ModuleLibraryEntry {
+  label: string;
+  kind: string;
+  picture: string;
+  /** What the card says under the label (who offers it). */
+  note?: string;
+  onTap(): void;
+}
+
+export interface PlanCamera {
+  entity: string;
+  floorId: string;
+  x: number;
+  z: number;
+  height: number;
+  heading: number;
+  tilt: number;
+  fov: number;
+  reach: number;
+  dome: boolean;
+  detections: { sensor: string; kind: "person" | "car" | "pet" | "motion"; on: boolean }[];
 }
 
 /** A piece a module adds to the 3D stage; the host draws it with its own means (a module never touches three.js). */
@@ -248,6 +331,21 @@ export type ScenePiece =
     }
   | {
       /**
+       * A figure standing in the plan (floor coordinates): a person as a neon silhouette, a car or an animal as a round
+       * pin with its symbol. A tap opens `entity` (a camera's picture).
+       */
+      kind: "figure";
+      id: string;
+      floorId: string;
+      at: Vec2;
+      look: "person" | "car" | "pet";
+      name: string;
+      /** "#rrggbb" (default: the people's pink). */
+      color?: string;
+      entity?: string;
+    }
+  | {
+      /**
        * A round symbol marker on a piece of furniture, like the device markers (a technical device's symbol). A tap opens
        * the module's card `card` (unfolds it and flies there), or its sheet `sheet` for a room.
        */
@@ -305,7 +403,51 @@ export type ScenePiece =
       floorId: string;
       areaId: string;
       flows: Record<string, { active: boolean; color: [number, number, number] }>;
+    }
+  | {
+      /** A picture on the screen face of a piece of furniture (a display, a frame): the host fits it into the face. */
+      kind: "screen";
+      furnitureId: string;
+      /** A URL or a data URL. */
+      picture: string;
+      /** Brightness 0..1 (dimmed at night); default 1. */
+      level?: number;
+      /** The pane behind a picture that does not fill the face (0..1 per channel). */
+      color?: [number, number, number];
+      /** A tap on the item opens this pop-up of the module (see `popups`). */
+      popup?: string;
     };
+
+/**
+ * A pop-up a module opens over the middle of the 3D view, built from plain sections the host draws in its own look:
+ * a picture, text, grouped rows, a check list, people, tiles, a media head, a form. The host closes it on a tap
+ * beside it or after `autoCloseMs`.
+ */
+export interface ModulePopup {
+  id: string;
+  title: string;
+  icon?: string;
+  /** Wider (a picture at full size). */
+  wide?: boolean;
+  sections: PopupSection[];
+}
+
+export type PopupSection =
+  | { kind: "image"; src: string; /** A camera entity: the host shows its stream when it can. */ live?: string }
+  | { kind: "text"; text: string; muted?: boolean }
+  | { kind: "heading"; text: string }
+  /** A line of values: a big one, a smaller one beside it, a highlighted note. */
+  | { kind: "line"; text: string; sub?: string; note?: string }
+  /** Groups of rows (days with their events): a lead (the time), the text, a small sub text, a detail shown when the group is open, a colour bar. */
+  | { kind: "groups"; groups: { key: string; title: string; strong?: boolean; open?: boolean; onToggle?(): void; rows: { lead: string; leadStrong?: boolean; text: string; sub?: string; detail?: string; color?: string }[] }[]; empty?: string }
+  | { kind: "checklist"; items: { id: string; text: string; done: boolean; onToggle(): void | Promise<void> }[]; empty?: string }
+  | { kind: "people"; items: { name: string; picture?: string | null; sub: string; bright: boolean }[] }
+  | { kind: "tiles"; items: { label: string; symbol: string; main: string; sub?: string }[] }
+  | { kind: "media"; picture?: string | null; title: string; sub?: string; buttons?: { label: string; onTap(): void | Promise<void> }[] }
+  /** A small form: fields with ids, the values come back on submit; `open` false shows only the button that opens it. */
+  | { kind: "form"; id: string; open: boolean; button: string; onOpen(): void; onCancel(): void; fields: { id: string; kind: "text" | "date" | "time" | "select"; placeholder?: string; value: string; options?: { id: string; label: string }[] }[]; submit: string; onSubmit(values: Record<string, string>): void | Promise<void> }
+  /** A line to type and send (a new item of a list). */
+  | { kind: "input"; placeholder: string; button: string; onSubmit(text: string): void | Promise<void> };
 
 /** A row of a module's glass card: a label with its value, coloured, with a position on a scale (0..100) when it has one. */
 export interface CardRow {
@@ -389,9 +531,23 @@ export type ModuleField =
   | { kind: "entity"; label: string; value: string | null; auto?: string | null; filter(id: string): boolean; set(v: string | null): void }
   | { kind: "select"; label: string; value: string; options: { id: string; label: string }[]; set(v: string): void }
   | { kind: "check"; label: string; value: boolean; set(v: boolean): void }
+  /** A line of text (a name), set when the field is left. */
+  | { kind: "input"; label: string; value: string; placeholder?: string; set(v: string): void }
+  /** A plain number (a fixed flow rate stamped on a pump, #987); empty = none. */
+  | { kind: "number"; label: string; value: number | null; step?: number; min?: number; max?: number; placeholder?: string; hint?: string; set(v: number | null): void }
   | { kind: "button"; label: string; primary?: boolean; title?: string; onTap(): void }
   /** A list of lines to edit, one per line (sentences, names). */
-  | { kind: "lines"; label: string; value: string[]; placeholder?: string; set(v: string[]): void };
+  | { kind: "lines"; label: string; value: string[]; placeholder?: string; set(v: string[]): void }
+  /** Pictures the user uploads (stored by the host, ids in `value`); `add` is the button's label. */
+  | { kind: "images"; label: string; value: string[]; add: string; set(ids: string[]): void }
+  /**
+   * Content the module draws itself (an editor of its own, e.g. a kitchen's wall elevation to tap units in): the host
+   * puts an empty element across the form and calls `mount` with it whenever the fields were made anew, and with
+   * undefined when the element goes. The module fills it with plain DOM (the host's form classes apply inside), answers
+   * its events and changes the plan through `updateBuilding` as usual. Hosts without this kind leave the field out.
+   * Since 4.0.8.
+   */
+  | { kind: "custom"; key: string; mount(el: HTMLElement | undefined): void };
 
 /** A pool's pipe as the module's flow logic sees it. */
 export interface PipeFlowDevice {
@@ -454,16 +610,24 @@ export interface NeonModule {
   roomSheets?(host: ModuleHost, place: { floorId: string; roomId: string }): ModuleSheet[];
   /** Sheets the ⭐ menu offers. */
   menuSheets?(host: ModuleHost): ModuleSheet[];
+  /** Entries the module offers in the editor's furniture library. */
+  libraryEntries?(host: ModuleHost): ModuleLibraryEntry[];
+  /** Pages of its own in the editor's settings, under Extensions. */
+  pages?(host: ModuleHost): ModulePage[];
   /** The module's knowledge about drawing pipes (the host's pipe tools show only with it). */
   pipes?: PipeRules;
   /** Pool Pro: the pools as the voice modules ask for them. */
   pools?(host: ModuleHost): SpokenPool[];
+  /** The module's pop-ups (opened by a tap on a `screen` piece, or by the module through `host.openPopup`). */
+  popups?(host: ModuleHost): ModulePopup[];
 }
 
 interface Loaded {
   id: string;
   release: number;
   module: NeonModule;
+  /** The pack came as a preview (see ModuleHost.preview). */
+  preview: boolean;
 }
 
 const loaded = new Map<string, Loaded>();
@@ -476,6 +640,8 @@ export interface ModulePack {
   id: string;
   release?: number;
   module?: { api: number; kind: string; approved?: boolean };
+  /** Delivered as a preview (a kit in the free trial): the module learns it as `host.preview`. */
+  preview?: boolean;
 }
 
 /** A module whose code an admin still has to read and approve (new, or an update waiting beside the running code). */
@@ -498,7 +664,7 @@ async function load(hass: HomeAssistant, pack: ModulePack): Promise<Loaded | nul
     const old = urls.get(pack.id);
     if (old) URL.revokeObjectURL(old);
     urls.set(pack.id, url);
-    const entry = { id: pack.id, release: got.release, module };
+    const entry = { id: pack.id, release: got.release, module, preview: !!pack.preview };
     loaded.set(pack.id, entry);
     return entry;
   } catch (err) {
@@ -518,7 +684,11 @@ export async function syncModules(hass: HomeAssistant, packs: readonly ModulePac
   await Promise.all(
     [...wanted.values()].map((p) => {
       const have = loaded.get(p.id);
-      if (have && have.release === (p.release ?? 1)) return Promise.resolve(have);
+      if (have && have.release === (p.release ?? 1)) {
+        // bought after the trial: the same release, no longer a preview
+        have.preview = !!p.preview;
+        return Promise.resolve(have);
+      }
       let job = loading.get(p.id);
       if (!job) {
         job = load(hass, p)
@@ -552,12 +722,20 @@ export function moduleHelp(language: string): string[] {
   return out;
 }
 
+/**
+ * The host as one module sees it: the same object for a full module; for a preview (its pack came with "preview":
+ * true) one that answers `preview` with true and hands everything else on to the host.
+ */
+export function hostFor(m: { preview: boolean }, host: ModuleHost): ModuleHost {
+  return m.preview ? (Object.create(host, { preview: { value: true, enumerable: true } }) as ModuleHost) : host;
+}
+
 /** Ask the voice modules in turn; the first answer wins. */
 export async function moduleVoice(sentence: string, host: ModuleHost): Promise<VoiceAnswer | null> {
   for (const m of loaded.values()) {
     if (!m.module.voice) continue;
     try {
-      const answer = await m.module.voice(sentence, host);
+      const answer = await m.module.voice(sentence, hostFor(m, host));
       if (answer) return answer;
     } catch (err) {
       console.warn(`NeonPlan 3D: module ${m.id} failed on "${sentence}"`, err);
@@ -568,39 +746,47 @@ export async function moduleVoice(sentence: string, host: ModuleHost): Promise<V
 
 /** Everything the loaded modules add to the stage. */
 export function moduleScene(host: ModuleHost): ScenePiece[] {
-  return collect((m) => m.scene?.(host));
+  return collect(host, (m, h) => m.scene?.(h));
+}
+
+export function modulePopups(host: ModuleHost): ModulePopup[] {
+  return [...loaded.values()].flatMap((m) => m.module.popups?.(hostFor(m, host)) ?? []);
 }
 
 export function moduleCards(host: ModuleHost): ModuleCard[] {
-  return collect((m) => m.cards?.(host));
+  return collect(host, (m, h) => m.cards?.(h));
 }
 
 export function moduleAlerts(host: ModuleHost): ModuleAlert[] {
-  return collect((m) => m.alerts?.(host));
+  return collect(host, (m, h) => m.alerts?.(h));
 }
 
 export function moduleWatched(host: ModuleHost): string[] {
-  return collect((m) => m.watched?.(host));
+  return collect(host, (m, h) => m.watched?.(h));
 }
 
 export function moduleAreaFields(host: ModuleHost, area: OutdoorArea): ModuleField[] {
-  return collect((m) => m.areaFields?.(host, area));
+  return collect(host, (m, h) => m.areaFields?.(h, area));
 }
 
 export function moduleFurnitureFields(host: ModuleHost, item: Furniture): ModuleField[] {
-  return collect((m) => m.furnitureFields?.(host, item));
+  return collect(host, (m, h) => m.furnitureFields?.(h, item));
 }
 
 export function moduleRoomFields(host: ModuleHost, room: Room, floor: Floor): ModuleField[] {
-  return collect((m) => m.roomFields?.(host, room, floor));
+  return collect(host, (m, h) => m.roomFields?.(h, room, floor));
 }
 
 export function moduleRoomSheets(host: ModuleHost, place: { floorId: string; roomId: string }): ModuleSheet[] {
-  return collect((m) => m.roomSheets?.(host, place));
+  return collect(host, (m, h) => m.roomSheets?.(h, place));
 }
 
 export function moduleMenuSheets(host: ModuleHost): ModuleSheet[] {
-  return collect((m) => m.menuSheets?.(host));
+  return collect(host, (m, h) => m.menuSheets?.(h));
+}
+
+export function moduleLibraryEntries(host: ModuleHost): ModuleLibraryEntry[] {
+  return collect(host, (m, h) => m.libraryEntries?.(h));
 }
 
 /** Every loaded module with settings, with its pack id (the 3D view's ⚙ menu lists them). */
@@ -613,7 +799,7 @@ export function moduleSettings(packId: string, host: ModuleHost): ModuleField[] 
   const m = loaded.get(packId);
   if (!m?.module.settings) return [];
   try {
-    return m.module.settings(host) ?? [];
+    return m.module.settings(hostFor(m, host)) ?? [];
   } catch (err) {
     console.warn(`NeonPlan 3D: module ${m.id} failed`, err);
     return [];
@@ -621,7 +807,7 @@ export function moduleSettings(packId: string, host: ModuleHost): ModuleField[] 
 }
 
 export function modulePools(host: ModuleHost): SpokenPool[] {
-  return collect((m) => m.pools?.(host));
+  return collect(host, (m, h) => m.pools?.(h));
 }
 
 /** The pipe rules of the first module that has them (null: no module draws pipes). */
@@ -635,11 +821,17 @@ export function anyModule(): boolean {
   return loaded.size > 0;
 }
 
-function collect<T>(pick: (m: NeonModule) => T[] | undefined | null): T[] {
-  const out: T[] = [];
+/** Pages of modules that came as a preview (the editor marks them). */
+const previewPages = new WeakSet<ModulePage>();
+
+/** The pages every module adds to the settings. */
+export function modulePages(host: ModuleHost): ModulePage[] {
+  const out: ModulePage[] = [];
   for (const m of loaded.values()) {
     try {
-      out.push(...(pick(m.module) ?? []));
+      const pages = m.module.pages?.(hostFor(m, host)) ?? [];
+      if (m.preview) for (const p of pages) previewPages.add(p);
+      out.push(...pages);
     } catch (err) {
       console.warn(`NeonPlan 3D: module ${m.id} failed`, err);
     }
@@ -647,9 +839,26 @@ function collect<T>(pick: (m: NeonModule) => T[] | undefined | null): T[] {
   return out;
 }
 
-/** For tests: register a module without loading code. */
-export function registerModule(module: NeonModule, release = 1): void {
-  loaded.set(module.id, { id: module.id, release, module });
+/** Whether a page comes from a module whose pack is a preview (see ModuleHost.preview). */
+export function isPreviewPage(page: ModulePage): boolean {
+  return previewPages.has(page);
+}
+
+function collect<T>(host: ModuleHost, pick: (m: NeonModule, host: ModuleHost) => T[] | undefined | null): T[] {
+  const out: T[] = [];
+  for (const m of loaded.values()) {
+    try {
+      out.push(...(pick(m.module, hostFor(m, host)) ?? []));
+    } catch (err) {
+      console.warn(`NeonPlan 3D: module ${m.id} failed`, err);
+    }
+  }
+  return out;
+}
+
+/** For tests: register a module without loading code (`preview`: as if its pack came as a preview). */
+export function registerModule(module: NeonModule, release = 1, preview = false): void {
+  loaded.set(module.id, { id: module.id, release, module, preview });
 }
 
 export function clearModules(): void {

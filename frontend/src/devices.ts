@@ -1,8 +1,8 @@
 // Devices of a room: which entities belong to an area, what kind they are, how they are placed and
 // what their state looks like. Pure functions (no Lit, no three.js) so they can be tested directly.
 
-import type { Furniture, EntityRef, FenceGate, Floor, LampMount, Opening, Placement, RoofWindow, Room, Vec2 } from "./model.ts";
-import { centroid, outdoorZones, pointInPolygon } from "./model.ts";
+import type { Building, Furniture, EntityRef, FenceGate, Floor, LampMount, Opening, Placement, RoofWindow, Room, Vec2 } from "./model.ts";
+import { centroid, inZone, outdoorZones, pointInPolygon } from "./model.ts";
 import { isRobotVacuum, packMotion, packScreen } from "./packs.ts";
 import type { HassEntity, HomeAssistant } from "./types.ts";
 
@@ -391,9 +391,17 @@ export function powerSensorsOf(hass: HomeAssistant, deviceId: string): string[] 
 }
 
 /** Friendly name without a leading area name ("Wohnzimmer Deckenlicht" in the Wohnzimmer -> "Deckenlicht"). */
-export function entityName(hass: HomeAssistant, entityId: string, areaName?: string): string {
+export function entityName(hass: HomeAssistant, entityId: string, areaName?: string, dropDevice = false): string {
   const st = hass.states[entityId];
-  const name = (st?.attributes.friendly_name as string | undefined) ?? hass.entities?.[entityId]?.name ?? entityId;
+  const entry = hass.entities?.[entityId];
+  let name = (st?.attributes.friendly_name as string | undefined) ?? entry?.name ?? entityId;
+  // Home Assistant 2026.11: friendly_name is the legacy "device + entity" name; where the device stands apart
+  // (the room panel), show the entity's own name as Home Assistant's dialogs do ("switch_living_a Ceiling light" -> "Ceiling light")
+  if (dropDevice && entry?.name && entry.device_id) {
+    const dev = hass.devices?.[entry.device_id];
+    const devName = (dev?.name_by_user || dev?.name || "").trim();
+    if (devName && name.toLowerCase() === `${devName} ${entry.name}`.toLowerCase()) name = entry.name;
+  }
   if (areaName && name.length > areaName.length + 1 && name.toLowerCase().startsWith(areaName.toLowerCase() + " ")) {
     const rest = name.slice(areaName.length + 1);
     return rest.charAt(0).toUpperCase() + rest.slice(1);
@@ -416,6 +424,19 @@ export function heatSensorOn(hass: HomeAssistant, ref: EntityRef | undefined): b
   return Number.isFinite(v) ? v > 0 : null;
 }
 
+/**
+ * A charger's status text read as charging and plugged in. Whole words only: "not_charging", "ready_to_charge" and
+ * "charger_free" are no charging, "disconnected" and "unplugged" no car at the cable.
+ */
+export function chargerStatus(raw: string): { charging: boolean; plugged: boolean } {
+  const s = raw.toLowerCase().trim().replace(/[\s-]+/g, "_");
+  const not = /(^|_)(not|no|nicht|kein|keine|un|dis)_?(charging|charge|connected|plugged|verbunden|angesteckt)/.test(s);
+  const free = /charger_free|^available$|^idle$|frei|abgesteckt|no_car|kein_fahrzeug/.test(s);
+  const charging = !not && !/ready_to_charge|charger_|complete|finish|charged|fertig|beendet|voll$|full/.test(s) && /(^|_)(charging|charge|laden|lädt|ladend|lade)($|_)/.test(s);
+  const plugged = charging || (!not && !free && /connect|plug|ready|insert|angesteckt|verbunden|wait|paused|suspend|preparing|complete|finish|charged|fertig|full|voll/.test(s));
+  return { charging, plugged };
+}
+
 export function isUnavailable(st: HassEntity | undefined): boolean {
   return !st || st.state === "unavailable" || st.state === "unknown";
 }
@@ -435,6 +456,38 @@ export function isStatusSensor(st: HassEntity | undefined): boolean {
 export function vacuumCleaning(state: string | undefined): boolean {
   if (!state) return false;
   return state === "cleaning" || /clean|sweep|mop/.test(state.toLowerCase());
+}
+
+/**
+ * A smart plug with a power sensor: a switch (or input_boolean) linked to an item together with a power reading. The
+ * plug is on all day, so the watts say whether the thing behind it runs and glows, as "running from (watts)" says –
+ * not the plug (#1233).
+ */
+export function meteredSwitch(entity: string | null | undefined, watts: number | null): boolean {
+  return !!entity && watts !== null && /^(switch|input_boolean)\./.test(entity);
+}
+
+/**
+ * Whether an item's own display or status light is lit by its linked entity: behind a metered smart plug by the watts
+ * (`running`), otherwise while the entity is active. A built-in microwave, an AV receiver, a water pump or an integrated
+ * dishwasher lit their display by the plug alone, while everything without a display already went by the watts (#1233).
+ */
+export function displayOn(st: HassEntity | undefined, metered: boolean, running: boolean): boolean {
+  return metered ? running : isActive(st);
+}
+
+/**
+ * A water heater (D582) heats by its own action, a switch that is on, or the power it draws; it is "on" (a faint glow)
+ * while its entity is not off. Behind a metered smart plug only the watts count: the plug on alone is neither (#1233).
+ */
+export function waterHeating(st: HassEntity | undefined, watts: number | null, runW: number): { heating: boolean; on: boolean } {
+  if (st && meteredSwitch(st.entity_id, watts)) {
+    const heating = (watts ?? 0) > runW;
+    return { heating, on: heating };
+  }
+  const switched = !!st && kindOf(st.entity_id) === "switch" && st.state === "on";
+  const heating = st?.attributes.hvac_action === "heating" || switched || (watts ?? 0) > runW;
+  return { heating, on: heating || (!!st && !["off", "unavailable", "unknown"].includes(st.state)) };
 }
 
 /** "Active" drives the glow of a device marker: light on, cover open, heating, playing, window open … */
@@ -514,6 +567,16 @@ export function onlyColor<T extends { color: [number, number, number] }>(glow: T
   return Math.min(diff, 360 - diff) <= 30 ? glow : null;
 }
 
+/**
+ * A lamp drawn in a fixed colour (#977): the light still says on/off and how bright, the colour is the chosen one –
+ * a warm white fixture whose entity reports colours, or a lamp that should simply look a certain way in the plan.
+ */
+export function fixedGlowColor<T extends { color: [number, number, number] }>(glow: T | null, hex: string | null | undefined): T | null {
+  if (!glow || !hex || !/^#[0-9a-f]{6}$/i.test(hex)) return glow;
+  const color = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255) as [number, number, number];
+  return { ...glow, color };
+}
+
 /** Colour (0..1 channels) and level (0..1) of a light that is on; null when off. */
 export function lightGlow(st: HassEntity | undefined, colorFrom?: HassEntity | undefined): { color: [number, number, number]; level: number } | null {
   if (!st || st.state !== "on") return null;
@@ -531,6 +594,17 @@ export function lightGlow(st: HassEntity | undefined, colorFrom?: HassEntity | u
     color = [1, 0.71, 0.28]; // warm neon amber (#ffb547)
   }
   return { color, level };
+}
+
+/**
+ * Whether a light can show colours at all. An "effect" on a white-only light is a mood or a scene (Loxone's
+ * LightController names the mood there, #977), not a colour loop – nothing to animate. A light that does not say
+ * its colour modes is taken as able.
+ */
+export function colorCapable(st: HassEntity): boolean {
+  const modes = st.attributes.supported_color_modes;
+  if (!Array.isArray(modes) || !modes.length) return true;
+  return modes.some((m) => ["hs", "rgb", "rgbw", "rgbww", "xy"].includes(String(m)));
 }
 
 /** Rough black-body colour for 2000–6500 K, tuned to stay warm and readable on the dark floor. */
@@ -644,6 +718,21 @@ export function autoPlace(room: Room, entityIds: readonly string[], taken: reado
 const COVER_CLASSES = new Set([undefined, "shutter", "blind", "awning", "shade", "curtain", "window"]);
 const GARAGE_COVERS = new Set(["garage", "gate"]);
 const WINDOW_CONTACTS = new Set(["window", "opening"]);
+/**
+ * An "opening" that is no window: a heating valve or its actuator reports open the same way. Matched to a window by
+ * itself, the window stood open in 3D whenever the room heated, and the window watch warned of heating with a
+ * window open in a house without a single window sensor (#1339). Told by its name; chosen by hand it still works.
+ */
+const NO_WINDOW = /valve|ventil|actuator|aktor|stellantrieb|klep/i;
+const A_WINDOW = /window|fenster|raam|fen[eê]tre|finestra|ventana/i;
+const isWindowContact = (hass: HomeAssistant, id: string): boolean => {
+  const st = hass.states[id];
+  const cls = st?.attributes.device_class as string | undefined;
+  if (!cls || !WINDOW_CONTACTS.has(cls)) return false;
+  if (cls === "window") return true;
+  const name = `${id} ${String(st?.attributes.friendly_name ?? "")}`;
+  return !NO_WINDOW.test(name) || A_WINDOW.test(name);
+};
 
 export interface OpeningEntities {
   cover: string | null;
@@ -655,6 +744,8 @@ export interface OpeningEntities {
   /** A sensor with the blind's position while it moves (0–100 % or 0–1, open = high). */
   position?: string | null;
   positionInverted?: boolean;
+  /** The cover reports its slats' tilt the other way round (0 = open). */
+  slatInvert?: boolean;
   /** A sensor with the sash's tilt angle (degrees), with the angle that counts as fully tilted, an offset and the sign. */
   tiltAngle?: string | null;
   tiltMax?: number | null;
@@ -701,6 +792,7 @@ export function openingEntities(hass: HomeAssistant, floors: readonly Floor[]): 
       // from a window turned into a door) would otherwise lower a roller shutter over a plain door (#682)
       position: cover && kindOf(cover) === "cover" && o.position && o.position !== "none" ? o.position : null,
       positionInverted: !!o.position_inverted,
+      ...(o.slat_invert ? { slatInvert: true } : {}),
       tiltAngle: o.tilt_angle && o.tilt_angle !== "none" ? o.tilt_angle : null,
       tiltMax: o.tilt_max ?? null,
       tiltOffset: o.tilt_offset ?? null,
@@ -721,7 +813,7 @@ export function openingEntities(hass: HomeAssistant, floors: readonly Floor[]): 
       const garages = own.filter((o) => o.type === "garage");
       // one blind for the whole room (e.g. a group) serves every window; a sensor belongs to one window
       const autoCover = pair(windows, covers, true);
-      const autoWindow = pair(windows, ids.filter((id) => kindOf(id) === "binary" && WINDOW_CONTACTS.has(cls(id)!)));
+      const autoWindow = pair(windows, ids.filter((id) => kindOf(id) === "binary" && isWindowContact(hass, id)));
       const autoDoor = pair(doors, ids.filter((id) => kindOf(id) === "binary" && cls(id) === "door"));
       const autoGarageCover = pair(garages, ids.filter((id) => kindOf(id) === "cover" && GARAGE_COVERS.has(cls(id) ?? "")));
       const autoGarageContact = pair(garages, ids.filter((id) => kindOf(id) === "binary" && cls(id) === "garage_door"));
@@ -782,7 +874,7 @@ export function openingState(
   hass: HomeAssistant,
   e: OpeningEntities,
   type: Opening["type"] = "window",
-): { open: number; open2: number; tilt: number; tilt2: number; cover: number | null; sensed: boolean; unlocked?: boolean } {
+): { open: number; open2: number; tilt: number; tilt2: number; cover: number | null; slats?: number | null; sensed: boolean; unlocked?: boolean } {
   // a drive that only gives a pulse (a switch, a button) reports nothing about the door: the contact does (#677)
   if (e.cover && isPulseDrive(e.cover)) e = { ...e, cover: null, position: null };
   // the door's smart lock: unlocked (or unlatched) gives the leaf a soft glow at its edge (#682)
@@ -820,6 +912,9 @@ export function openingState(
     if (typeof pos === "number") cover = 1 - Math.min(100, Math.max(0, pos)) / 100;
     else cover = c.state === "closed" ? 1 : c.state === "opening" || c.state === "closing" ? 0.5 : 0;
   } else if (e.cover) cover = 0;
+  // a venetian blind or Raffstore: how far its slats stand open (1 = level, 0 = shut)
+  const slatsOpen = c && !isUnavailable(c) ? slatTilt(c, !!e.slatInvert) : null;
+  const slats = slatsOpen === null ? {} : { slats: slatsOpen / 100 };
   if (type === "door") {
     const p = pos(e.contact);
     // a cover that is a gate, garage door or door is the door itself (a sliding gate on a sliding door): it moves the
@@ -829,7 +924,7 @@ export function openingState(
       return { open: leaf, open2: pos(e.contact2) === "open" ? 1 : 0, tilt: 0, tilt2: 0, cover: null, sensed: true, ...lockOpen };
     }
     // a door with a roller shutter (front door, French window, sliding door): the blind comes down over it
-    return { open: p === null ? (e.shut ? 0 : DOOR_DEFAULT_OPEN) : p === "closed" ? 0 : 1, open2: pos(e.contact2) === "open" ? 1 : 0, tilt: 0, tilt2: 0, cover, sensed: p !== null || cover !== null, ...lockOpen };
+    return { open: p === null ? (e.shut ? 0 : DOOR_DEFAULT_OPEN) : p === "closed" ? 0 : 1, open2: pos(e.contact2) === "open" ? 1 : 0, tilt: 0, tilt2: 0, cover, ...slats, sensed: p !== null || cover !== null, ...lockOpen };
   }
   if (type === "garage") {
     // a garage door without a cover shows its contact: open or closed (read like a door's, so text states and
@@ -839,7 +934,33 @@ export function openingState(
     if (cover === null) cover = p === null || p === "closed" ? 1 : 0;
     return { open: 0, open2: 0, tilt: 0, tilt2: 0, cover, sensed };
   }
-  return { open, open2, tilt: tiltFrac, tilt2: tilted2 ? 1 : 0, cover, sensed: known(e.contact) || known(e.tilt) || Number.isFinite(angleRaw), ...lockOpen };
+  return { open, open2, tilt: tiltFrac, tilt2: tilted2 ? 1 : 0, cover, ...slats, sensed: known(e.contact) || known(e.tilt) || Number.isFinite(angleRaw), ...lockOpen };
+}
+
+/**
+ * Whether an opening stands open, as the 3D view draws it: a sash or leaf turned, a garage door up. A garage door's
+ * `cover` says how far it is DOWN (1 = closed), so it stands open below 0.98 – read the other way round it counted
+ * every closed garage door as open (#1261). Without a sensor a garage door is closed. A tilted window is not "open".
+ */
+export function openingOpen(s: ReturnType<typeof openingState>, type: Opening["type"]): boolean {
+  if (type === "garage") return (s.cover ?? 1) < 0.98;
+  return s.open > 0.02 || s.open2 > 0.02;
+}
+
+/**
+ * How far the slats of a cover stand open (0–100, 100 = level), as it reports them – or turned round for an
+ * integration that reports 0 for open slats. Null for a cover without slats.
+ */
+export function slatTilt(st: HassEntity | undefined, invert = false): number | null {
+  const t = st?.attributes.current_tilt_position;
+  if (typeof t !== "number" || !Number.isFinite(t)) return null;
+  const v = Math.min(100, Math.max(0, t));
+  return invert ? 100 - v : v;
+}
+
+/** Whether a window of the plan turns this cover's slats round ("Invert slats"). */
+export function slatsInverted(building: Building | null | undefined, entityId: string): boolean {
+  return !!building?.floors.some((f) => f.openings.some((o) => o.cover === entityId && o.slat_invert));
 }
 
 /**
@@ -979,13 +1100,16 @@ export interface AwningState {
  * Awnings: their cover's position (or that of a separate position sensor), and whether they run. A cover that only
  * reports open/closed and opening/closing moves along in 3D at its set run time.
  */
-export function awningStates(hass: HomeAssistant, floors: readonly Floor[]): Map<string, AwningState> {
+export function awningStates(hass: HomeAssistant, floors: readonly Floor[], links?: ReadonlyMap<string, { entity: string | null }>): Map<string, AwningState> {
   const out = new Map<string, AwningState>();
   for (const floor of floors)
     for (const f of floor.furniture) {
       // a motorised curtain or roll-down screen from a pack follows its cover the same way (#511)
       if (f.type !== "awning" && !packMotion(f.type)) continue;
-      const id = f.entity && f.entity !== "none" ? f.entity : null;
+      // `links`: the cover found by itself when the field is left on "Automatic" – the editor named it, a tap worked
+      // it, but the awning in 3D never moved
+      const picked = f.entity ?? links?.get(f.id)?.entity ?? null;
+      const id = picked && picked !== "none" ? picked : null;
       const st = id ? hass.states[id] : undefined;
       const time = f.awning_time ?? 20;
       if (!st || isUnavailable(st)) {
@@ -1062,12 +1186,53 @@ function isPower(hass: HomeAssistant, id: string): boolean {
   return id.startsWith("sensor.") && hass.states[id]?.attributes.device_class === "power";
 }
 
-/** Power sensor of an entity's device. */
-function devicePower(hass: HomeAssistant, id: string): string | null {
-  if (isPower(hass, id)) return id;
-  const device = hass.entities?.[id]?.device_id;
+/**
+ * Power sensor of an entity: the entity itself, or a power sensor of the same device. On a hub (one device for a
+ * whole house, its entities in several areas) only a power sensor in the entity's own area counts, else every light
+ * of the house would get the first meter of the hub (#243).
+ */
+export function powerSensorOf(hass: HomeAssistant, entityId: string): string | null {
+  if (isPower(hass, entityId)) return entityId;
+  // a motion, door or presence sensor uses no power worth a pin: the meter of its device (a wired presence sensor,
+  // a hub) belongs to something else, and the pin said "3 W" at a motion sensor (#337)
+  if (entityId.startsWith("binary_sensor.")) return null;
+  const device = hass.entities?.[entityId]?.device_id;
   if (!device) return null;
-  return powerSensorsOf(hass, device).find((e) => e !== id) ?? null;
+  const hub = isHubDevice(hass, device);
+  const area = entityAreaId(hass, entityId);
+  const list = powerSensorsOf(hass, device).filter((e) => e !== entityId);
+  if (!list.length) return null;
+  // the entity's own meter first: PowerCalc names it after the entity (sensor.<light>_power) …
+  const own = `sensor.${entityId.slice(entityId.indexOf(".") + 1)}_power`;
+  if (list.includes(own)) return own;
+  // … or after its name ("Licht Bad Decke power" for the light "Bad Decke"): each meter goes to the entity of the
+  // device whose name it carries – the longest one, so "Küche Insel power" is not the meter of "Küche" (#743)
+  const label = (id: string) => String(hass.states[id]?.attributes.friendly_name ?? "").trim().toLowerCase();
+  const named = (meter: string, id: string): number => {
+    const obj = id.slice(id.indexOf(".") + 1);
+    const name = label(id);
+    if (obj.length >= 4 && meter.slice(meter.indexOf(".") + 1).includes(obj)) return obj.length;
+    return name.length >= 4 && label(meter).includes(name) ? name.length : 0;
+  };
+  const siblings = list.length > 1 || hub ? Object.values(hass.entities ?? {}).filter((e) => e.device_id === device && !e.entity_id.startsWith("sensor.")).map((e) => e.entity_id) : [entityId];
+  const ownerOf = (meter: string): string | null => {
+    let best: string | null = null;
+    let score = 0;
+    for (const id of siblings) {
+      const n = named(meter, id);
+      if (n > score) [best, score] = [id, n];
+    }
+    return best;
+  };
+  const owners = new Map(list.map((m) => [m, ownerOf(m)]));
+  const mine = list.find((m) => owners.get(m) === entityId);
+  if (mine) return mine;
+  // then one in the same area; a meter filed under another room, or named after another entity of the device,
+  // belongs to that one (#743)
+  const free = list.filter((m) => owners.get(m) === null);
+  const same = free.find((e) => area !== null && entityAreaId(hass, e) === area);
+  if (same || hub) return same ?? null;
+  return free.find((e) => area === null || entityAreaId(hass, e) === null || entityAreaId(hass, e) === area) ?? null;
 }
 
 /**
@@ -1120,7 +1285,7 @@ export function furnitureEntities(hass: HomeAssistant, floors: readonly Floor[])
       }
       let power: string | null = f.power === "none" ? null : (f.power ?? null);
       if (f.power == null) {
-        power = entity ? devicePower(hass, entity) : null;
+        power = entity ? powerSensorOf(hass, entity) : null;
         if (!power && pattern && room && !lamp) {
           const all = areaEntities(hass, room.area_id);
           power = all.find((id) => isPower(hass, id) && !used.has(id) && pattern.test(name(id))) ?? null;
@@ -1149,6 +1314,19 @@ export function fanSpeed(st: HassEntity | undefined): number {
   return typeof pct === "number" && Number.isFinite(pct) ? Math.max(0, Math.min(1, pct / 100)) : 0.6;
 }
 
+/**
+ * Whether a media player lights the screen of the furniture it is linked to (a TV, a smart display): while it plays,
+ * is paused or buffers, and while it is "on" (many TV integrations, Samsung and LG, never report more than that).
+ * "idle" is dark: a Music Assistant player with nothing queued, a cast target waiting (#1417) – except on a player
+ * that says it is a TV (Android TV, Fire TV report "idle" on their home screen, the picture is on); off, standby,
+ * unavailable and unknown are dark.
+ */
+export function mediaScreenLit(st: HassEntity | undefined): boolean {
+  if (!st) return false;
+  if (st.state === "idle") return st.attributes.device_class === "tv";
+  return ["playing", "paused", "buffering", "on"].includes(st.state);
+}
+
 /** Glow colour of a TV screen for the app that is running (brand colours of common apps). */
 export function appColor(st: HassEntity | undefined): [number, number, number] | null {
   if (!st || st.state === "off" || st.state === "standby" || isUnavailable(st)) return null;
@@ -1169,7 +1347,7 @@ export function appColor(st: HassEntity | undefined): [number, number, number] |
  * panel. `more` are the other entities of the room's area, offered on request.
  */
 export function roomPanelEntities(hass: HomeAssistant, floor: Floor, room: Room, roofWindows: readonly RoofWindow[] = []): { shown: string[]; more: string[] } {
-  const inRoom = (x: number, z: number) => pointInPolygon([x, z], room.points);
+  const inRoom = inZone(floor, room);
   const furniture = furnitureEntities(hass, [floor]);
   const openings = openingEntities(hass, [floor]);
   const shown = [
@@ -1343,13 +1521,47 @@ export function robotRoom<R extends { name: string; area_id?: string | null }>(h
   return null;
 }
 
-/** The room a robot's name for it means ("Küche", "kitchen", the area's id). */
-export function roomNamed<R extends { name: string; area_id?: string | null }>(hass: HomeAssistant, rooms: readonly R[], raw: unknown): R | null {
+/**
+ * The room a robot's name for it means ("Küche", "kitchen", the area's id): the room named exactly so, else one whose
+ * name holds it or is held by it. `match` asks for one of the two only.
+ */
+export function roomNamed<R extends { name: string; area_id?: string | null }>(hass: HomeAssistant, rooms: readonly R[], raw: unknown, match?: "exact" | "loose"): R | null {
   if (typeof raw !== "string" || !raw || raw === "unknown" || raw === "unavailable") return null;
   const want = roomKey(raw);
   if (!want) return null;
   const names = (r: R) => [r.name, r.area_id ?? "", (r.area_id && hass.areas?.[r.area_id]?.name) || ""].map(roomKey).filter(Boolean);
-  return rooms.find((r) => names(r).includes(want)) ?? rooms.find((r) => names(r).some((n) => n.length >= 3 && (n.includes(want) || want.includes(n)))) ?? null;
+  return (
+    (match !== "loose" ? rooms.find((r) => names(r).includes(want)) : undefined) ??
+    (match !== "exact" ? rooms.find((r) => names(r).some((n) => n.length >= 3 && (n.includes(want) || want.includes(n)))) : undefined) ??
+    null
+  );
+}
+
+/**
+ * The room a robot with maps of several floors reports, on whichever floor it lies (idea: akobza, #1132): one dock,
+ * and the robot is carried to another floor. The dock's floor comes first, then the others in the order given – a
+ * room named exactly so anywhere before a room merely named alike, so "Bad" upstairs does not catch "Bad unten".
+ * Floors in `skip` are left out: they have a dock of their own for this vacuum, which shows the robot there.
+ */
+export function robotRoomAcross<F extends { id: string; rooms: readonly { name: string; area_id?: string | null }[] }>(
+  hass: HomeAssistant,
+  floors: readonly F[],
+  dockFloor: string,
+  vacuum: string | null,
+  sensor: string | null,
+  skip: ReadonlySet<string> = new Set(),
+): { floor: F; room: F["rooms"][number] } | null {
+  const attrs = vacuum ? hass.states[vacuum]?.attributes : undefined;
+  const order = [...floors.filter((f) => f.id === dockFloor), ...floors.filter((f) => f.id !== dockFloor && !skip.has(f.id))];
+  for (const raw of [sensor ? hass.states[sensor]?.state : undefined, attrs?.current_room, attrs?.room, attrs?.current_segment]) {
+    for (const match of ["exact", "loose"] as const) {
+      for (const floor of order) {
+        const room = roomNamed<F["rooms"][number]>(hass, floor.rooms, raw, match);
+        if (room) return { floor, room };
+      }
+    }
+  }
+  return null;
 }
 
 /** Covers that are doors rather than blinds: a central "close all" leaves them alone. */
@@ -1375,7 +1587,24 @@ export function floorControls(hass: HomeAssistant, floor: Floor): { lights: stri
   }
   for (const pl of floor.placements) add(pl.entity_id);
   for (const f of floor.furniture) add(f.entity);
+  // a blind linked to its window by hand (not in the room's area): the phone's blinds page left it out (#1361)
+  for (const o of openingEntities(hass, [floor]).values()) add(o.cover);
   return { lights: [...lights], covers: [...covers] };
+}
+
+/** The thermostats of a floor (a page of the phone bar): from its rooms' areas, placed devices and linked furniture. */
+export function floorClimates(hass: HomeAssistant, floor: Floor): string[] {
+  const out = new Set<string>();
+  const add = (id: string | null | undefined) => {
+    if (id && id.startsWith("climate.") && hass.states[id]) out.add(id);
+  };
+  for (const room of floor.rooms) {
+    const hidden = new Set(room.hidden ?? []);
+    for (const id of areaEntities(hass, room.area_id)) if (!hidden.has(id)) add(id);
+  }
+  for (const pl of floor.placements) add(pl.entity_id);
+  for (const f of floor.furniture) add(f.entity);
+  return [...out];
 }
 
 /** The service a favourite runs when tapped: scenes and scripts start, buttons are pressed, the rest toggles. */
@@ -1388,14 +1617,23 @@ export function favoriteCall(entityId: string): [domain: string, service: string
 }
 
 /**
+ * Opens a path inside Home Assistant without a reload, the way its own navigate() does: the new history entry
+ * names the page it came from (`from`), so a subview's ← goes back here instead of to the dashboard's first view (#1171).
+ */
+export function haNavigate(path: string): void {
+  if (path === location.pathname + location.search) return;
+  history.pushState({ from: location.pathname }, "", path);
+  window.dispatchEvent(new CustomEvent("location-changed", { bubbles: true, composed: true, detail: { replace: false } }));
+}
+
+/**
  * Run an own button (D143) from an element inside the dashboard: navigate, more-info, a service, or a
  * DOM event – "ll-custom" is what Home Assistant's fire-dom-event sends, and browser_mod listens for it.
  */
 export function runButton(hass: HomeAssistant, from: HTMLElement, b: { action: string; target?: string | null; data?: Record<string, unknown> | null }): void {
   const target = b.target?.trim() ?? "";
   if (b.action === "navigate" && target) {
-    history.pushState(null, "", target);
-    window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
+    haNavigate(target);
   } else if (b.action === "more_info" && target) {
     from.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: target }, bubbles: true, composed: true }));
   } else if (b.action === "service" && target.includes(".")) {

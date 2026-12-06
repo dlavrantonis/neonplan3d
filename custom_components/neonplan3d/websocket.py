@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.loader import async_get_integration
+from homeassistant.util import dt as dt_util
 import voluptuous as vol
 
 from . import license as lic
@@ -28,11 +29,12 @@ from .const import (
     SIGNAL_BUILDING_UPDATED,
     SIGNAL_PLANS_UPDATED,
     SIGNAL_RELOAD,
+    SIGNAL_STYLE,
 )
 from .diagnostics_report import DiagnosticsError, DiagnosticsReporter
 from .locate.recorder import ws_locate_rec
 from .locate.ws import COMMANDS as LOCATE_COMMANDS
-from .packs import MAX_PACK_SIZE, PackError, module_sha, parts_of, verify_pack
+from .packs import MAX_PACK_SIZE, PackError, expired, module_sha, parts_of, verify_pack
 from .schema import BUILDING_SCHEMA, IMAGE_DATA, empty_building
 from .screens import KINDS, screens_of
 from .storage import FloorplanData, PlanData, complete
@@ -90,6 +92,7 @@ def async_register_commands(hass: HomeAssistant) -> None:
         ws_license_activate,
         ws_license_remove,
         ws_license_refresh,
+        ws_license_trial_start,
         ws_backup_export,
         ws_backup_import,
         ws_timetravel_history,
@@ -105,6 +108,7 @@ def async_register_commands(hass: HomeAssistant) -> None:
         ws_voice_settings_set,
         ws_voice_converse,
         ws_locate_rec,
+        ws_previews_get,
     ):
         websocket_api.async_register_command(hass, command)
     for command in LOCATE_COMMANDS:
@@ -156,6 +160,8 @@ async def ws_get_building(hass: HomeAssistant, connection: websocket_api.ActiveC
         vol.Required("type"): "neonplan3d/building/save",
         vol.Required("building"): BUILDING_SCHEMA,
         _PLAN: _PLAN_ID,
+        # the revision the edit was made on: a save over a newer plan (saved elsewhere meanwhile) is refused
+        vol.Optional("base_revision"): vol.Coerce(int),
     }
 )
 @websocket_api.require_admin
@@ -163,8 +169,14 @@ async def ws_get_building(hass: HomeAssistant, connection: websocket_api.ActiveC
 async def ws_save_building(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
-    """Replace the building."""
+    """Replace the building, unless it was edited on an older revision than the one stored (#1059)."""
     if (plan := _plan(hass, connection, msg)) is None:
+        return
+    base = msg.get("base_revision")
+    if base is not None and base != plan.revision:
+        # a phone that slept in the background overnight would otherwise write its old plan over the newer one
+        text = f"The plan was saved elsewhere meanwhile (revision {plan.revision})."
+        connection.send_error(msg["id"], "stale_plan", text)
         return
     revision = await plan.async_save_building(msg["building"])
     connection.send_result(msg["id"], {"revision": revision})
@@ -410,10 +422,14 @@ async def ws_plans_locate(hass: HomeAssistant, connection: websocket_api.ActiveC
 @websocket_api.websocket_command({vol.Required("type"): "neonplan3d/packs/list"})
 @callback
 def ws_packs_list(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
-    """Return the imported furniture packs (every user needs them to see the furniture)."""
+    """Return the imported furniture packs (every user needs them to see the furniture). A trial pack whose time ran
+    out is left out and removed (the hourly check would remove it soon anyway)."""
     if (data := _data(hass, connection, msg)) is None:
         return
-    connection.send_result(msg["id"], {"packs": [_without_code(p) for p in data.packs]})
+    now = dt_util.utcnow()
+    if data.expired_packs(now):
+        hass.async_create_task(data.async_drop_expired(now))
+    connection.send_result(msg["id"], {"packs": [_without_code(p) for p in data.packs if not expired(p, now)]})
 
 
 def _without_code(pack: dict[str, Any]) -> dict[str, Any]:
@@ -449,6 +465,9 @@ def ws_modules_code(hass: HomeAssistant, connection: websocket_api.ActiveConnect
     if (data := _data(hass, connection, msg)) is None:
         return
     pack = next((p for p in data.packs if p["id"] == msg["pack_id"]), None)
+    if pack is not None and expired(pack, dt_util.utcnow()):
+        # a trial module whose time ran out does not run any more
+        pack = None
     module = pack.get("module") if pack else None
     if pack is None or not isinstance(module, dict) or not isinstance(module.get("code"), str):
         connection.send_error(msg["id"], "not_found", "no such module")
@@ -482,7 +501,7 @@ async def ws_packs_import(hass: HomeAssistant, connection: websocket_api.ActiveC
     if (data := _data(hass, connection, msg)) is None:
         return
     try:
-        payload = verify_pack(msg["pack"], instance=await lic.async_instance_fingerprint(hass))
+        payload = verify_pack(msg["pack"], instance=await lic.async_instance_fingerprint(hass), now=dt_util.utcnow())
     except PackError as err:
         connection.send_error(msg["id"], err.code, err.detail or err.code)
         return
@@ -540,6 +559,8 @@ async def ws_license_get(hass: HomeAssistant, connection: websocket_api.ActiveCo
     """The installation's fingerprint, the key's state and the catalog of bought packs."""
     if (data := _data(hass, connection, msg)) is None:
         return
+    # a trial that ended: its packs go now, not only with the next check
+    await data.async_drop_expired(dt_util.utcnow())
     connection.send_result(msg["id"], lic.status(data, await lic.async_instance_fingerprint(hass)))
 
 
@@ -573,6 +594,24 @@ async def ws_license_refresh(
 ) -> None:
     """Ask the shop again now (new purchases, updates of installed packs)."""
     await _license_call(hass, connection, msg, lambda data: lic.async_refresh(hass, data))
+
+
+@websocket_api.websocket_command({vol.Required("type"): "neonplan3d/license/trial_start"})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_license_trial_start(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Start the free trial of all extensions for this key and installation and install what it brings."""
+    await _license_call(hass, connection, msg, lambda data: lic.async_start_trial(hass, data))
+
+
+@websocket_api.websocket_command({vol.Required("type"): "neonplan3d/previews/get"})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_previews_get(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Pictures and names of the shop's furniture (for the library's locked cards); empty while the shop is away."""
+    connection.send_result(msg["id"], await lic.async_fetch_previews(hass))
 
 
 @websocket_api.websocket_command(
@@ -650,6 +689,7 @@ async def ws_backup_import(
         connection.send_error(msg["id"], "invalid_format", str(err))
         return
     instance = await lic.async_instance_fingerprint(hass)
+    now = dt_util.utcnow()
     packs: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     for entry in msg["packs"]:
@@ -661,7 +701,7 @@ async def ws_backup_import(
             continue
         try:
             text = json.dumps({"payload": source, "signature": signature})
-            clean = verify_pack(text, instance=instance)
+            clean = verify_pack(text, instance=instance, now=now)
         except (PackError, TypeError, ValueError) as err:
             skipped.append({"id": name, "reason": getattr(err, "code", "bad_signature")})
             continue
@@ -787,9 +827,13 @@ def ws_diagnostics_client(hass: HomeAssistant, connection: websocket_api.ActiveC
         vol.Required("type"): "neonplan3d/voice/subscribe",
         vol.Optional("announce", default=False): bool,
         vol.Optional("reload", default=False): bool,
+        vol.Optional("style", default=False): bool,
         # what the view shows, for the card templates' overview of the open screens
         vol.Optional("view"): {
             vol.Optional("kind", default="panel"): vol.In(KINDS),
+            # the plan this view shows; a view of the main plan leaves it out. Without it here, a view of a second
+            # plan was turned away with "invalid_format" and tried again on every update, flooding the log (#1242)
+            vol.Optional("plan"): vol.Any(None, _PLAN_ID),
             vol.Optional("screen"): vol.Any(None, vol.All(str, vol.Length(max=60))),
             vol.Optional("template"): vol.Any(None, vol.All(str, vol.Length(max=60))),
             vol.Optional("device"): vol.Any(None, vol.All(str, vol.Length(max=80))),
@@ -804,6 +848,11 @@ def ws_voice_subscribe(hass: HomeAssistant, connection: websocket_api.ActiveConn
 
     @callback
     def forward(ask: dict[str, Any]) -> None:
+        # where people are, while shown to admins only: never sent to another user's view (#1129)
+        if ask.get("admins_only") and ask.get("show_rooms") and not connection.user.is_admin:
+            if not ask.get("ask_id"):
+                return
+            ask = {**ask, "show_rooms": []}
         connection.send_message(websocket_api.event_message(msg["id"], ask))
 
     @callback
@@ -814,12 +863,18 @@ def ws_voice_subscribe(hass: HomeAssistant, connection: websocket_api.ActiveConn
     def forward_reload(reload: dict[str, Any]) -> None:
         connection.send_message(websocket_api.event_message(msg["id"], {"reload": reload}))
 
+    @callback
+    def forward_style(style: dict[str, Any]) -> None:
+        connection.send_message(websocket_api.event_message(msg["id"], {"style": style}))
+
     unsubs = [async_dispatcher_connect(hass, SIGNAL_ASK, forward)]
     if msg["announce"]:
         unsubs.append(async_dispatcher_connect(hass, SIGNAL_ANNOUNCE, forward_announce))
     if msg["reload"]:
         # asked for by name: an older frontend would take the call for a sentence
         unsubs.append(async_dispatcher_connect(hass, SIGNAL_RELOAD, forward_reload))
+    if msg["style"]:
+        unsubs.append(async_dispatcher_connect(hass, SIGNAL_STYLE, forward_style))
 
     screen_key: str | None = None
     if "view" in msg:

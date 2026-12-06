@@ -74,7 +74,7 @@ export interface SectionProfile {
   y(v: number): number;
 }
 
-export function sectionProfile(s: Pick<RoofSection, "x0" | "z0" | "x1" | "z1" | "axis" | "flip" | "shape" | "eave_a" | "eave_b" | "pitch_a" | "pitch_b">): SectionProfile {
+export function sectionProfile(s: Pick<RoofSection, "x0" | "z0" | "x1" | "z1" | "axis" | "flip" | "shape" | "eave_a" | "eave_b" | "pitch_a" | "pitch_b"> & Partial<Pick<RoofSection, "pitch_upper">>): SectionProfile {
   const w = sectionFrame(s).w;
   const ea = s.eave_a;
   const eb = s.eave_b;
@@ -83,8 +83,8 @@ export function sectionProfile(s: Pick<RoofSection, "x0" | "z0" | "x1" | "z1" | 
   if (s.shape === "flat" || s.shape === "parapet") return { vr: w / 2, rh: ea, y: () => ea };
   if (s.shape === "pent") return { vr: w, rh: ea + w * ta, y: (v) => ea + v * ta };
   if (s.shape === "mansard") {
-    // two slopes a side: the steep lower one (the pitch set) up to the break, a 30° upper one to the ridge
-    const m = mansardParts(w, ea, eb, ta, tb);
+    // two slopes a side: the steep lower one (the pitch set) up to the break, the upper one (30° unless set) to the ridge
+    const m = mansardParts(w, ea, eb, ta, tb, mansardUpper(s));
     return { vr: m.vr, rh: m.rh, y: m.y };
   }
   // the slopes meet where they are equally high: a lower eave or a flatter slope moves the ridge
@@ -107,6 +107,8 @@ export function activeSections(b: RoofHolder): readonly RoofSection[] {
 
 /** Thickness of the roof slab (the walls under it end this far below the profile). */
 export const ROOF_THICK = 0.14;
+/** A roof that ends this close beside a point (m) still counts as that point's roof where a lower roof covers it. */
+const ROOF_NEAR = 0.03;
 
 /**
  * Whether a section can reach below a floor's ceiling: its wall top or one of its eaves lies lower. A low
@@ -125,6 +127,19 @@ export function sectionAbove(s: Parameters<typeof sectionProfile>[0], level: num
   return sectionProfile(s).rh - ROOF_THICK > level + 0.01;
 }
 
+/** Whether a plan point lies within `d` of a polygon's edge. */
+function nearOutline(points: readonly Vec2[], x: number, z: number, d: number): boolean {
+  for (let i = 0; i < points.length; i++) {
+    const [ax, az] = points[i];
+    const [bx, bz] = points[(i + 1) % points.length];
+    const [dx, dz] = [bx - ax, bz - az];
+    const l2 = dx * dx + dz * dz;
+    const t = l2 < 1e-12 ? 0 : Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / l2));
+    if (Math.hypot(x - ax - dx * t, z - az - dz * t) <= d) return true;
+  }
+  return false;
+}
+
 /**
  * The underside of the roof above a plan point (absolute height): the lowest covered section, or
  * null outside every section (canopies do not count, and neither does a single roof: it sits on
@@ -132,10 +147,14 @@ export function sectionAbove(s: Parameters<typeof sectionProfile>[0], level: num
  */
 export function roofUnderAt(b: RoofHolder, x: number, z: number, level?: number): number | null {
   let best: number | null = null;
+  // the roofs that end a few centimetres beside the point, and the ones covering it (see below)
+  const besides: { s: RoofSection; y: number }[] = [];
+  const covering: RoofSection[] = [];
   const o = Math.max(0, b.settings.roof.overhang ?? 0);
   // where sections overlap, the higher roof is the ceiling: a dormer or a cross gable over the main
   // slope, a lower annex roof running under a higher one
-  for (const s of activeSections(b)) {
+  const all = activeSections(b);
+  for (const s of all) {
     if (s.open) continue;
     // with a floor level: roofs lying wholly below that floor are left out (#621)
     if (level !== undefined && !sectionAbove(s, level)) continue;
@@ -147,17 +166,68 @@ export function roofUnderAt(b: RoofHolder, x: number, z: number, level?: number)
     const [u, v] = sectionUV(s, x, z);
     const fr = sectionFrame({ ...s, rotation: 0 });
     const m = 1e-6;
-    if (u < fr.u0 - (set(2) ?? 0) - m || u > fr.u1 + (set(3) ?? 0) + m || v < -(set(0) ?? 0) - m || v > fr.w + (set(1) ?? 0) + m) continue;
-    // a free-shaped flat roof covers its polygon only
-    if (s.points && s.points.length >= 3 && !pointInPolygon([x, z], s.points)) continue;
+    const [u0, u1, v0, v1] = [fr.u0 - (set(2) ?? 0), fr.u1 + (set(3) ?? 0), -(set(0) ?? 0), fr.w + (set(1) ?? 0)];
+    const off = Math.max(u0 - u, u - u1, v0 - v, v - v1);
+    const shaped = !!s.points && s.points.length >= 3;
+    if (off > ROOF_NEAR) continue;
+    // a free-shaped flat roof covers its polygon only – its edge included: a roof that took the floor's outline ends
+    // exactly on the outer wall faces, and a face on the edge counted as beside the roof, so that wall stood up
+    // through it with a slanting top (#1389)
+    if (shaped && !pointInPolygon([x, z], s.points!) && !nearOutline(s.points!, x, z, ROOF_NEAR)) continue;
     // hipped ends and broken slopes: the planes decide, the profile across is the fallback
     const flat = s.shape === "flat" || s.shape === "parapet";
     const so = Math.max(0, s.overhang ?? o);
-    const planes = flat ? null : sectionHeightAt(sectionGeometry(s, { a: set(0) ?? so, b: set(1) ?? so, u0: set(2) ?? so, u1: set(3) ?? so }), u, v);
-    const y = (planes ?? sectionProfile(s).y(v)) - ROOF_THICK;
-    best = best === null ? y : Math.max(best, y);
+    const [cu, cv] = [Math.min(u1, Math.max(u0, u)), Math.min(v1, Math.max(v0, v))];
+    const planes = flat ? null : sectionHeightAt(sectionGeometry(s, { a: set(0) ?? so, b: set(1) ?? so, u0: set(2) ?? so, u1: set(3) ?? so }), cu, cv);
+    const y = (planes ?? sectionProfile(s).y(cv)) - ROOF_THICK;
+    if (off > m && !shaped) besides.push({ s, y });
+    else {
+      best = best === null ? y : Math.max(best, y);
+      covering.push(s);
+    }
   }
-  return best;
+  // a wall face a few millimetres outside its own roof, over a lower roof (a garage roof whose ridge pokes above
+  // this floor): the wall ends under its own roof's edge, not at the lower roof (#1051). Where no roof covers the
+  // point at all, nothing changes. A dormer or cross gable beside the point does not count when the roof it sits on
+  // covers the point: the slope opens only within the dormer's rectangle, so a wall meeting the dormer steps up
+  // right at its edge, not 3 cm before it (#1145).
+  let beside: number | null = null;
+  if (best !== null)
+    for (const { s, y } of besides) {
+      if (beside !== null && y <= beside) continue;
+      const parent = dormerParent(all, s);
+      if (parent && covering.includes(parent)) continue;
+      beside = y;
+    }
+  return best !== null && beside !== null && beside > best ? beside : best;
+}
+
+/**
+ * How high a wall of the floor at `level` rises under a dormer (or a cross gable) whose own walls start above the
+ * wall's top (#1156): up to where the dormer's front and cheeks begin (its wall top less the roof's thickness), so a
+ * window under the dormer fits and no gap stays between the wall and the dormer's front. Only where the slope the
+ * dormer sits on comes down into this floor (the room reaches up into the dormer there); elsewhere – a loft above a
+ * ceiling, a lower floor – nothing changes. Absolute heights; `top` is the wall's own top above the floor. Null
+ * without dormers.
+ */
+export function dormerRise(b: RoofHolder, level: number): ((x: number, z: number, top: number) => number | null) | null {
+  const all = activeSections(b);
+  const pairs = all.flatMap((d) => {
+    const parent = d.open ? null : dormerParent(all, d);
+    return parent && !parent.open ? [{ d, slope: { settings: { roof: { ...b.settings.roof, sections: [parent] } } }, start: d.base - ROOF_THICK }] : [];
+  });
+  if (!pairs.length) return null;
+  return (x, z, top) => {
+    const wallTop = level + top;
+    let out: number | null = null;
+    for (const { d, slope, start } of pairs) {
+      if (start <= wallTop + 1e-6 || (out !== null && start <= out) || !onSection(d, x, z)) continue;
+      const under = roofUnderAt(slope, x, z, level);
+      if (under === null || under >= wallTop - 1e-6) continue;
+      out = start;
+    }
+    return out;
+  };
 }
 
 /**
@@ -241,10 +311,13 @@ export function polygonBox(points: readonly Vec2[]): Pick<RoofSection, "x0" | "z
 
 /**
  * The outline of a floor's rooms at the outer wall faces: the exterior walls chained into a loop (the
- * largest one, for a house with a courtyard), grown by the wall thickness. Null without rooms.
+ * largest one, for a house with a courtyard), grown by the wall thickness. Null without rooms, and null where the
+ * walls do not close – a room with sides left open, a carport. With `open` such sides count like walls, so a garage
+ * with its open shelter still has an outline (#1390).
  */
-export function floorOutline(rooms: readonly Room[], free: readonly FreeWall[], exterior: number, interior: number): Vec2[] | null {
-  const walls = generateWalls(rooms, { exterior, interior }, free).walls.filter((w) => w.exterior && !w.free);
+export function floorOutline(rooms: readonly Room[], free: readonly FreeWall[], exterior: number, interior: number, open = false): Vec2[] | null {
+  const all = open ? rooms.map((r) => ({ ...r, wall_heights: undefined, wall_slopes: undefined })) : rooms;
+  const walls = generateWalls(all, { exterior, interior }, free).walls.filter((w) => w.exterior && !w.free);
   if (!walls.length) return null;
   // walls are not all drawn the same way round, so the loop is walked by shared end points
   const key = (p: Vec2) => `${Math.round(p[0] * 1000)}:${Math.round(p[1] * 1000)}`;
@@ -285,18 +358,35 @@ export function floorOutline(rooms: readonly Room[], free: readonly FreeWall[], 
   return clean.length >= 3 ? offsetPolygon(clean, exterior) : null;
 }
 
-const MANSARD_UPPER = Math.tan(30 * DEG);
+/** The upper slope of a mansard roof in degrees when none is set (every mansard drawn before #1183). */
+export const MANSARD_UPPER_DEFAULT = 30;
+/** The range an upper mansard slope is kept in (degrees). */
+export const MANSARD_UPPER_MIN = 5;
+export const MANSARD_UPPER_MAX = 60;
 
-/** A mansard profile: the lower slopes reach their break at 2.4 m of rise or 30 % of the width, the upper ones meet at the ridge. */
-function mansardParts(w: number, ea: number, eb: number, ta: number, tb: number) {
+/** The upper slope of a mansard section in degrees: as set (kept in its range), else 30° (#1183). */
+export function mansardUpperPitch(s: Partial<Pick<RoofSection, "pitch_upper">>): number {
+  const p = s.pitch_upper;
+  return typeof p === "number" && Number.isFinite(p) ? Math.min(MANSARD_UPPER_MAX, Math.max(MANSARD_UPPER_MIN, p)) : MANSARD_UPPER_DEFAULT;
+}
+
+function mansardUpper(s: Partial<Pick<RoofSection, "pitch_upper">>): number {
+  return Math.tan(mansardUpperPitch(s) * DEG);
+}
+
+/**
+ * A mansard profile: the lower slopes (ta, tb) reach their break at 2.4 m of rise or 30 % of the width, the
+ * upper ones (tu) meet at the ridge.
+ */
+function mansardParts(w: number, ea: number, eb: number, ta: number, tb: number, tu: number) {
   const vla = Math.min(w * 0.3, ta > 1e-6 ? 2.4 / ta : w * 0.3);
   const vlb = Math.min(w * 0.3, tb > 1e-6 ? 2.4 / tb : w * 0.3);
   const yla = ea + vla * ta;
   const ylb = eb + vlb * tb;
-  // the upper slopes meet where they are equally high
-  const vr = Math.min(w - vlb, Math.max(vla, (ylb - yla + MANSARD_UPPER * (w - vlb + vla)) / (2 * MANSARD_UPPER)));
-  const rh = yla + (vr - vla) * MANSARD_UPPER;
-  const y = (v: number) => (v <= vla ? ea + v * ta : v <= vr ? yla + (v - vla) * MANSARD_UPPER : v <= w - vlb ? ylb + (w - vlb - v) * MANSARD_UPPER : eb + (w - v) * tb);
+  // the upper slopes meet where they are equally high (kept between the two breaks)
+  const vr = Math.min(w - vlb, Math.max(vla, (ylb - yla + tu * (w - vlb + vla)) / (2 * tu)));
+  const rh = yla + (vr - vla) * tu;
+  const y = (v: number) => (v <= vla ? ea + v * ta : v <= vr ? yla + (v - vla) * tu : v <= w - vlb ? ylb + (w - vlb - v) * tu : eb + (w - v) * tb);
   return { vla, vlb, yla, ylb, vr, rh, y };
 }
 
@@ -343,7 +433,7 @@ export function sectionGeometry(s: RoofSection, ov: SectionOverhang): SectionGeo
     return { faces: [[a0, a1, rs], [a1, b1, rs], [b1, b0, rs], [b0, a0, rs]], rim: [a0, a1, b1, b0], ridges: [[a0, rs], [b0, rs], [a1, rs], [b1, rs]], gable: null, gables: [null, null] };
   }
   if (s.shape === "mansard") {
-    const m = mansardParts(w, s.eave_a, s.eave_b, ta, tb);
+    const m = mansardParts(w, s.eave_a, s.eave_b, ta, tb, mansardUpper(s));
     const mg: [number, number][] = [[0, pr.y(0)], [m.vla, m.yla], [m.vr, m.rh], [w - m.vlb, m.ylb], [w, pr.y(w)]];
     const la0: Q = [U0, m.vla, m.yla];
     const la1: Q = [U1, m.vla, m.yla];
@@ -727,10 +817,32 @@ export function wallTopUnder(b: Building, x0: number, z0: number, x1: number, z1
   return tops.length ? Math.max(...tops) : null;
 }
 
-/** The floor a roof section sits on: the highest one with rooms that starts below the section's base. */
-export function sectionFloor(b: Building, sec: Pick<RoofSection, "base">): Building["floors"][number] | undefined {
+/**
+ * The floor a roof section sits on: the highest one with rooms that starts below the section's base – of those, the
+ * highest with rooms under the section; a floor that starts at the base itself with rooms under the section is it. In a split-level house a floor beside it at another level carries the roof
+ * next door, not this one (#1097).
+ */
+export function sectionFloor(
+  b: Building,
+  sec: Pick<RoofSection, "base"> & Partial<Pick<RoofSection, "x0" | "z0" | "x1" | "z1" | "points" | "rotation" | "pivot">>,
+): Building["floors"][number] | undefined {
   const floors = b.floors.filter((f) => f.rooms.length > 0).sort((p, q) => p.elevation - q.elevation);
-  return [...floors].reverse().find((f) => f.elevation < sec.base - 0.05) ?? floors[0];
+  const below = [...floors].reverse().filter((f) => f.elevation < sec.base - 0.05);
+  if (sec.x0 !== undefined && sec.z0 !== undefined && sec.x1 !== undefined && sec.z1 !== undefined) {
+    // probes well inside the section: its middle and points most of the way to its corners
+    const poly = sectionPolygon({ x0: sec.x0, z0: sec.z0, x1: sec.x1, z1: sec.z1, points: sec.points, rotation: sec.rotation, pivot: sec.pivot }, 0);
+    const mx = poly.reduce((a, p) => a + p[0], 0) / poly.length;
+    const mz = poly.reduce((a, p) => a + p[1], 0) / poly.length;
+    const probes: Vec2[] = [[mx, mz], ...poly.map((p) => [mx + (p[0] - mx) * 0.6, mz + (p[1] - mz) * 0.6] as Vec2)];
+    const roomsUnder = (f: Building["floors"][number]) => f.rooms.some((r) => r.points.length >= 3 && probes.some((p) => pointInPolygon(p, r.points)));
+    // a roof that begins at a floor's own level (no knee wall) with that floor's rooms under it: they are its attic –
+    // on the floor below, the roof drew gables of its own in front of the attic's outer walls (#1199)
+    const level = floors.find((f) => Math.abs(f.elevation - sec.base) <= 0.05 && roomsUnder(f));
+    if (level) return level;
+    const under = below.length > 1 ? below.find(roomsUnder) : undefined;
+    if (under) return under;
+  }
+  return below[0] ?? floors[0];
 }
 
 /** Height of the ridge (or of the high edge of a pent roof) above the ground. */
@@ -1011,6 +1123,84 @@ export function meetLine(face: readonly Q[], cover: readonly Q[]): [Q, Q] | null
   return Math.hypot(a[0] - b[0], a[1] - b[1]) > 0.05 ? [a, b] : null;
 }
 
+/**
+ * A section's overhang where the edge it hangs off lies under another roof's body (#1315): that roof hides the
+ * section there, but beyond its own walls only its slab hides anything, so the overhang stayed as a strip of roof with
+ * nothing behind it – a hip roof drawn under a gable showed its eave under the gable's. `faces` gives a roof plane
+ * without those parts, `line` the parts of a line on the roof (an eave, a rake, a ridge's end) that stay. Null when
+ * no other roof lies over the section.
+ */
+export function overhangTrim(s: RoofSection, geom: SectionGeometry, covers: readonly LocalCover[]): { faces: (f: Q[]) => Q[][]; line: (p: Q, q: Q) => [Q, Q][] } | null {
+  const deep = covers.filter((c) => !Number.isFinite(c.depth));
+  if (!deep.length) return null;
+  const fr = sectionFrame(s);
+  // the edge a point hangs off: the nearest point 5 cm inside the section's own outline
+  const E = 0.05;
+  const lim: [number, number][] = [
+    [fr.u0, fr.u1],
+    [0, fr.w],
+  ];
+  const clamp = (x: number, k: number) => Math.min(lim[k][1] - E, Math.max(lim[k][0] + E, x));
+  /** The stretches (along `axis`, from `a` to `b`) of the line just inside the edge that are not under a body; open at their outer ends. */
+  const kept = (axis: 0 | 1, other: number, a: number, b: number): [number, number][] => {
+    const [x0, x1] = [clamp(Math.min(a, b), axis), clamp(Math.max(a, b), axis)];
+    const fixed = clamp(other, 1 - axis);
+    const pt = (x: number): Q => {
+      const [u, v] = axis === 0 ? [x, fixed] : [fixed, x];
+      return [u, v, sectionHeightAt(geom, u, v) ?? 0];
+    };
+    return lineOutside(pt(x0), pt(x1), deep).map(([p, q]) => [p[axis] <= x0 + 1e-6 ? -Infinity : p[axis], q[axis] >= x1 - 1e-6 ? Infinity : q[axis]]);
+  };
+  const whole = (r: [number, number][]) => r.length === 1 && r[0][0] === -Infinity && r[0][1] === Infinity;
+  return {
+    faces: (f) => {
+      const body = clipUV(clipUV(clipUV(clipUV(f, 0, fr.u0, false), 0, fr.u1, true), 1, 0, false), 1, fr.w, true);
+      const out: Q[][] = body.length >= 3 ? [body] : [];
+      let cutAny = false;
+      // the overhang beyond each end (with its corners) and along each side between them
+      const sides: [Q[], 0 | 1, number][] = [
+        [clipUV(f, 0, fr.u0, true), 1, fr.u0],
+        [clipUV(f, 0, fr.u1, false), 1, fr.u1],
+        [clipUV(clipUV(clipUV(f, 1, 0, true), 0, fr.u0, false), 0, fr.u1, true), 0, 0],
+        [clipUV(clipUV(clipUV(f, 1, fr.w, false), 0, fr.u0, false), 0, fr.u1, true), 0, fr.w],
+      ];
+      for (const [piece, axis, edge] of sides) {
+        if (piece.length < 3 || areaOf(piece) < 1e-6) continue;
+        const xs = piece.map((q) => q[axis]);
+        const stay = kept(axis, edge, Math.min(...xs), Math.max(...xs));
+        if (whole(stay)) {
+          out.push(piece);
+          continue;
+        }
+        cutAny = true;
+        for (const [from, to] of stay) {
+          let part = piece;
+          if (from > -Infinity) part = clipUV(part, axis, from, false);
+          if (to < Infinity) part = clipUV(part, axis, to, true);
+          if (part.length >= 3 && areaOf(part) > 1e-6) out.push(part);
+        }
+      }
+      // nothing cut: the plane in one piece, as before
+      return cutAny ? out : [f];
+    },
+    line: (p, q) => {
+      const inside = (r: Q) => r[0] > fr.u0 - 1e-6 && r[0] < fr.u1 + 1e-6 && r[1] > -1e-6 && r[1] < fr.w + 1e-6;
+      if (inside(p) && inside(q)) return [[p, q]];
+      const axis = Math.abs(q[0] - p[0]) >= Math.abs(q[1] - p[1]) ? 0 : 1;
+      const d = q[axis] - p[axis];
+      if (Math.abs(d) < 1e-9) return [[p, q]];
+      const stay = kept(axis, p[1 - axis], p[axis], q[axis]);
+      if (whole(stay)) return [[p, q]];
+      const at = (t: number): Q => [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t];
+      const [lo, hi] = [Math.min(p[axis], q[axis]), Math.max(p[axis], q[axis])];
+      return stay.flatMap(([from, to]): [Q, Q][] => {
+        const ts = [(Math.max(lo, from) - p[axis]) / d, (Math.min(hi, to) - p[axis]) / d].sort((x, y) => x - y);
+        return ts[1] - ts[0] > 1e-6 ? [[at(ts[0]), at(ts[1])]] : [];
+      });
+    },
+  };
+}
+
 /** A section's planes in the plan (x, z, height) as covers for the others: deep over its walls, only its slab on its overhang. */
 export function sectionCovers(s: RoofSection, faces: readonly Q[][]): RoofCover[] {
   const fr = sectionFrame(s);
@@ -1033,17 +1223,47 @@ export function coversIn(s: RoofSection, covers: readonly RoofCover[]): LocalCov
   return covers.map((c) => ({ poly: c.poly.map(([x, z, y]) => [...sectionUV(s, x, z), y] as Q), depth: c.depth }));
 }
 
-/** Whether two sections cut each other where they overlap: closed sloped ones, neither a dormer on the other. */
+/**
+ * Whether two sections cut each other where they overlap: closed sloped ones – also a dormer or a cross gable and the
+ * roof it sits on (#1315): each keeps what shows above the other, and they meet in valleys. Only a dormer with a flat
+ * roof, or an open one, still opens a hole in the slope instead (see crossAsWing).
+ */
 export function sectionsCut(sections: readonly RoofSection[], p: RoofSection, q: RoofSection): boolean {
   const sloped = (s: RoofSection) => !s.open && s.shape !== "flat" && s.shape !== "parapet";
   if (p === q || !sloped(p) || !sloped(q)) return false;
-  return dormerParent(sections, p) !== q && dormerParent(sections, q) !== p;
+  return (dormerParent(sections, p) !== q || crossAsWing(sections, p)) && (dormerParent(sections, q) !== p || crossAsWing(sections, q));
+}
+
+/**
+ * A section sitting on a bigger roof at an angle to it (not square to its ridge): drawn as a wing cut by that roof,
+ * not as a dormer with a hole. A dormer turned along with its turned roof (#634) is still a dormer.
+ */
+export function turnedDormer(sections: readonly RoofSection[], d: RoofSection): boolean {
+  const parent = dormerParent(sections, d);
+  if (!parent) return false;
+  const a = (((d.rotation ?? 0) - (parent.rotation ?? 0)) % 90) + 90;
+  return Math.min(a % 90, 90 - (a % 90)) > 0.5;
+}
+
+/**
+ * A section on a bigger roof that meets it like a wing – each keeps what shows above the other, with a valley where
+ * they meet – instead of opening a hole in it: every sloped dormer and cross gable. A hole cut as strips across the
+ * dormer's depth left a saw-tooth edge in the slope and no valley line, and the dormer's own roof ran on under the
+ * slope beside the valleys, where its eaves are lower than its ridge (#1315); a cross gable as high as its roof, at a
+ * hipped end, had parts of both roofs left standing (#970). Only a flat roof on a slope (its edge against the slope is
+ * straight) and an open one keep the hole.
+ */
+export function crossAsWing(sections: readonly RoofSection[], d: RoofSection): boolean {
+  if (turnedDormer(sections, d)) return true;
+  if (d.open || d.shape === "flat" || d.shape === "parapet") return false;
+  return dormerParent(sections, d) !== null;
 }
 
 /**
  * A wing whose ridge runs at right angles into the slope of another section (an L- or T-shaped house, #605): that
  * section and the wing's end (0 = u0, 1 = u1) that meets it. The wing is not higher than that roof, its width lies
- * within that roof's length, and its end reaches the roof without passing its ridge. Null otherwise – a section on
+ * within that roof's length, its end reaches the roof without passing its ridge, and its ridge is higher than that roof's eave
+ * there. Null otherwise – a section on
  * its own, a dormer, a cross gable sitting on its parent's slope.
  */
 export function wingJunction(sections: readonly RoofSection[], s: RoofSection): { host: RoofSection; end: 0 | 1 } | null {
@@ -1069,6 +1289,14 @@ export function wingJunction(sections: readonly RoofSection[], s: RoofSection): 
     if (fr.u0 < hu0 - 0.05 && fr.u1 >= hu0 - 0.05 && fr.u1 <= ridgeU + 0.05) end = 1;
     else if (fr.u1 > hu1 + 0.05 && fr.u0 <= hu1 + 0.05 && fr.u0 >= ridgeU - 0.05) end = 0;
     if (end === null) continue;
+    // the wing must come up to the host's roof there: with its ridge below the host's eave on that side it ends at
+    // the wall under that roof (a garage's roof beside a higher storey) and would run on through the house (#1280)
+    const hfr = sectionFrame(h);
+    const hp = sectionProfile(h);
+    const along = (v: number) => hfr.at(hfr.u0, v)[s.axis === "x" ? 0 : 1];
+    const edge = end === 1 ? hu0 : hu1;
+    const eave = Math.abs(along(0) - edge) <= Math.abs(along(hfr.w) - edge) ? hp.y(0) : hp.y(hfr.w);
+    if (rh <= eave + 0.02) continue;
     if (!best || area(h) > area(best.host)) best = { host: h, end };
   }
   return best;

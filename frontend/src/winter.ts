@@ -49,14 +49,71 @@ function outsideC(hass: HomeAssistant, id: string | null): number | null {
   return String(st!.attributes.temperature_unit ?? "°C").includes("F") ? ((v - 32) * 5) / 9 : v;
 }
 
+const SNOW_DAYS_MS = 3 * 24 * 3600_000;
+
+/**
+ * When it last snowed, by Home Assistant's history of the weather entity (ms; 0 = not within three days): the same
+ * answer on every device. Each device used to remember it for itself, so a tablet that showed NeonPlan during the
+ * snowfall kept its snow for days while the phone had none (#1322), and the memory of one weather entity went on
+ * under another (#1380).
+ */
+const snowHistory = new Map<string, number>();
+const snowAsked = new Map<string, number>();
+
+interface SnowRow {
+  s?: string;
+  lu?: number;
+  lc?: number;
+}
+
+/** The end of the last snowfall in a history list (rows in time order; a snowfall still going on ends "now"). */
+export function lastSnowfall(rows: readonly SnowRow[], now: number): number {
+  let last = 0;
+  rows.forEach((r, i) => {
+    if (!SNOWING.has(r.s ?? "")) return;
+    const next = rows[i + 1];
+    const end = next ? (next.lu ?? next.lc ?? 0) * 1000 : now;
+    last = Math.max(last, Math.min(now, end));
+  });
+  return last;
+}
+
+/**
+ * Asks Home Assistant when the weather entity last reported snow (once an hour at most); resolves true when the
+ * answer changed what is known, so the view looks again. Without the history the device's own memory stays in use.
+ */
+export async function loadSnowHistory(hass: HomeAssistant, weatherId: string | null, now = Date.now()): Promise<boolean> {
+  if (!weatherId || !hasFeature("fun_winter") || now - (snowAsked.get(weatherId) ?? 0) < 3600_000) return false;
+  snowAsked.set(weatherId, now);
+  try {
+    const rows = await hass.callWS<Record<string, SnowRow[]> | null>({
+      type: "history/history_during_period",
+      start_time: new Date(now - SNOW_DAYS_MS).toISOString(),
+      entity_ids: [weatherId],
+      minimal_response: true,
+      no_attributes: true,
+      significant_changes_only: false,
+    });
+    const last = lastSnowfall(rows?.[weatherId] ?? [], now);
+    const changed = snowHistory.get(weatherId) !== last;
+    snowHistory.set(weatherId, last);
+    return changed;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * How much snow lies (0 … 1): all of it while it snows; afterwards it stays while it freezes (up to three days) and
- * melts away within six hours once it is warmer than 1 °C. When it last snowed is remembered on this device.
+ * melts away within six hours once it is warmer than 1 °C. When it last snowed comes from Home Assistant's history
+ * (`loadSnowHistory`); only without it from what this device remembers.
  */
 export function snowLevel(hass: HomeAssistant, b: Building, weatherId: string | null, now = Date.now(), store: Pick<Storage, "getItem" | "setItem"> | null = safeStorage()): number {
   if (!hasFeature("fun_winter") || winterOf(b).snow === false || !weatherId) return 0;
   const state = hass.states[weatherId]?.state ?? "";
+  const known = snowHistory.get(weatherId);
   if (SNOWING.has(state)) {
+    if (known !== undefined) snowHistory.set(weatherId, now);
     try {
       store?.setItem(LAST_SNOW, String(now));
     } catch {
@@ -64,8 +121,8 @@ export function snowLevel(hass: HomeAssistant, b: Building, weatherId: string | 
     }
     return 1;
   }
-  const last = Number(store?.getItem(LAST_SNOW) ?? 0);
-  if (!last || now - last > 3 * 24 * 3600_000) return 0;
+  const last = known ?? Number(store?.getItem(LAST_SNOW) ?? 0);
+  if (!last || now - last > SNOW_DAYS_MS) return 0;
   const t = outsideC(hass, weatherId);
   if (t === null || t <= 1) return 1;
   // a thaw: it melts over six hours from the last snowfall on
@@ -81,12 +138,14 @@ function safeStorage(): Storage | null {
 }
 
 /** The lawns under snow: a white patch on each, a little above its surface. */
-export function lawnSnow(b: Building, level: number): { floorId: string; points: Vec2[]; y: number; color: [number, number, number]; opacity: number }[] {
+export function lawnSnow(b: Building, level: number): { floorId: string; points: Vec2[]; y: number; color: [number, number, number]; opacity: number; follow?: { areaId: string; lift: number } }[] {
   if (level <= 0) return [];
-  const out: { floorId: string; points: Vec2[]; y: number; color: [number, number, number]; opacity: number }[] = [];
+  const out: { floorId: string; points: Vec2[]; y: number; color: [number, number, number]; opacity: number; follow?: { areaId: string; lift: number } }[] = [];
   for (const floor of b.floors)
     for (const a of floor.outdoor ?? [])
-      if (a.type === "lawn" && a.points.length >= 3) out.push({ floorId: floor.id, points: a.points, y: areaGround(floor, a) + OUTDOOR_TOP[a.type] + 0.025, color: [0.93, 0.96, 1], opacity: 0.78 * level });
+      if (a.type === "lawn" && a.points.length >= 3)
+        // on a sloping lawn the snow follows the ground (#1036)
+        out.push({ floorId: floor.id, points: a.points, y: areaGround(floor, a) + OUTDOOR_TOP[a.type] + 0.025, color: [0.93, 0.96, 1], opacity: 0.78 * level, ...(a.slope ? { follow: { areaId: a.id, lift: 0.025 } } : {}) });
   return out;
 }
 

@@ -3,7 +3,7 @@
 
 import { css, html, LitElement, nothing, type TemplateResult } from "lit";
 import "./cam-still.ts";
-import { areaEntities, coverCalls, coverTiltButtons, entityName, groupByDevice, isUnavailable, kindOf, roomClimateSensors, roomClimateValue, roomPanelEntities, fromCelsius, tempUnit, type DeviceKind } from "../devices.ts";
+import { areaEntities, coverCalls, coverTiltButtons, slatTilt, slatsInverted, entityName, groupByDevice, isUnavailable, kindOf, roomClimateSensors, roomClimateValue, roomPanelEntities, fromCelsius, tempUnit, type DeviceKind } from "../devices.ts";
 import { formatNumber, translate, type I18nKey } from "../i18n.ts";
 import { hasFeature, released } from "../features.ts";
 import { locatedPersons, personsShown } from "../presence.ts";
@@ -52,6 +52,9 @@ export class Fp3dRoomPanel extends LitElement {
     confirmEntities: { attribute: false },
     sheets: { attribute: false },
     readOnly: { type: Boolean },
+    walk: { type: Boolean },
+    collapsible: { type: Boolean },
+    compact: { type: Boolean, reflect: true },
     _showAll: { state: true },
   };
 
@@ -65,6 +68,11 @@ export class Fp3dRoomPanel extends LitElement {
   declare confirmEntities: Set<string> | null;
   /** Time travel: the panel shows the past and switches nothing. */
   declare readOnly: boolean;
+  /** Offer the walk starting in this room (#950): a tap fires "walk-here". */
+  declare walk: boolean;
+  /** The phone view: the panel opens folded – the room's name and its buttons, the house stays in sight – and unfolds its devices on a tap. */
+  declare collapsible: boolean;
+  declare compact: boolean;
   /** What modules offer in this room (📢 an announcement …): a button each, a tap fires "sheet-open" with its id. */
   declare sheets: { id: string; icon: string; title: string }[] | null;
   /** Show the other devices of the area as well (their main entities). */
@@ -110,7 +118,7 @@ export class Fp3dRoomPanel extends LitElement {
   }
 
   private name(id: string): string {
-    return entityName(this.hass, id, this.areaName);
+    return entityName(this.hass, id, this.areaName, true);
   }
 
   private nameButton(id: string) {
@@ -146,6 +154,11 @@ export class Fp3dRoomPanel extends LitElement {
     return html`<p class="fp3d-rp-facts fp3d-rp-here">
       ${here.map((p, i) => html`${i ? ", " : ""}<span style="color:${p.color}">●</span> ${p.name}`)}
     </p>`;
+  }
+
+  protected willUpdate(changed: Map<string, unknown>): void {
+    if (this.collapsible && (changed.has("room") || changed.has("collapsible")) && (changed.get("room") as Room | null | undefined)?.id !== this.room?.id) this.compact = true;
+    if (!this.collapsible && this.compact) this.compact = false;
   }
 
   protected render() {
@@ -202,10 +215,21 @@ export class Fp3dRoomPanel extends LitElement {
               </div>`
             : nothing}
         </div>
+        ${this.walk && !this.readOnly && room.points.length >= 3
+          ? html`<button class="fp3d-rp-close fp3d-rp-walk" title=${this.t("walk_start")} aria-label=${this.t("walk_start")} @click=${() => this.fire("walk-here")}>
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13" cy="4.5" r="1.8" /><path d="m9 20 2.5-6 2.5 2.5V21M7.5 11l3-3.5 3.5 1.5 2 3.5M11.5 14l1-5" /></svg>
+            </button>`
+          : nothing}
         <button class="fp3d-rp-close" aria-label=${this.t("close")} @click=${() => this.fire("close")}>
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
         </button>
       </header>
+      ${this.collapsible && room.area_id && ids.length
+        ? html`<button class="fp3d-rp-fold" aria-expanded=${!this.compact} @click=${() => (this.compact = !this.compact)}>
+            <span aria-hidden="true">${this.compact ? "▴" : "▾"}</span>
+            ${this.compact ? `${this.t("panel_fold_open")}${lightsOn.length ? ` · ${this.t("panel_fold_lights", { n: lightsOn.length })}` : ""}` : this.t("panel_fold_close")}
+          </button>`
+        : nothing}
       <div class="fp3d-rp-body">
         ${!room.area_id
           ? html`<p class="fp3d-rp-note">${this.t("panel_no_area")}</p>`
@@ -300,6 +324,15 @@ export class Fp3dRoomPanel extends LitElement {
     </div>`;
   }
 
+  /** A row's symbol: the own one of the furniture or the placed device behind this entity (#1005), else by kind. */
+  private rowIcon(kind: DeviceKind, id: string) {
+    const f = this.floor;
+    const own = f?.furniture.find((m) => m.icon && (m.entity === id || m.fan === id))?.icon ?? f?.placements.find((p) => p.icon && p.entity_id === id)?.icon;
+    if (!own) return icon(kind);
+    const clean = own.replace(/^mdi:/, "").replace(/[^a-z0-9-]/gi, "");
+    return html`<ha-icon icon=${`mdi:${clean}`} style="--mdc-icon-size:18px"></ha-icon>`;
+  }
+
   private lightRow(st: HassEntity) {
     const a = st.attributes;
     const on = st.state === "on";
@@ -312,7 +345,7 @@ export class Fp3dRoomPanel extends LitElement {
     const kMax = (a.max_color_temp_kelvin as number | undefined) ?? 6500;
     const id = st.entity_id;
     return html`<div class="fp3d-rp-row">
-      <span class="fp3d-rp-icon ${on ? "fp3d-rp-on" : ""}">${icon("light")}</span>
+      <span class="fp3d-rp-icon ${on ? "fp3d-rp-on" : ""}">${this.rowIcon("light", id)}</span>
       ${this.nameButton(id)}
       <span class="fp3d-rp-state">${this.stateOf(st)}</span>
       ${this.toggle(st, on, () => this.call("light", "toggle", { entity_id: id }))}
@@ -366,7 +399,7 @@ export class Fp3dRoomPanel extends LitElement {
     const id = st.entity_id;
     const na = isUnavailable(st);
     return html`<div class="fp3d-rp-row">
-      <span class="fp3d-rp-icon">${icon("cover")}</span>
+      <span class="fp3d-rp-icon">${this.rowIcon("cover", st.entity_id)}</span>
       ${this.nameButton(id)}
       <span class="fp3d-rp-state">${this.stateOf(st)}</span>
       <div class="fp3d-rp-buttons">
@@ -396,8 +429,11 @@ export class Fp3dRoomPanel extends LitElement {
               min="0"
               max="100"
               ?disabled=${na}
-              .value=${String(a.current_tilt_position)}
-              @change=${(e: Event) => this.call("cover", "set_cover_tilt_position", { entity_id: id, tilt_position: Number((e.target as HTMLInputElement).value) })}
+              .value=${String(slatTilt(st, slatsInverted(this.building, id)) ?? 0)}
+              @change=${(e: Event) => {
+                const shown = Number((e.target as HTMLInputElement).value);
+                this.call("cover", "set_cover_tilt_position", { entity_id: id, tilt_position: slatsInverted(this.building, id) ? 100 - shown : shown });
+              }}
           /></label>`
         : coverTiltButtons(this.hass?.states[id])
           ? html`<div class="fp3d-rp-buttons">
@@ -418,7 +454,7 @@ export class Fp3dRoomPanel extends LitElement {
     const modes = (a.hvac_modes as string[] | undefined) ?? [];
     const set = (v: number) => this.call("climate", "set_temperature", { entity_id: id, temperature: Math.min(max, Math.max(min, Math.round(v / step) * step)) });
     return html`<div class="fp3d-rp-row">
-      <span class="fp3d-rp-icon ${a.hvac_action === "heating" ? "fp3d-rp-on" : ""}">${icon("climate")}</span>
+      <span class="fp3d-rp-icon ${a.hvac_action === "heating" ? "fp3d-rp-on" : ""}">${this.rowIcon("climate", st.entity_id)}</span>
       ${this.nameButton(id)}
       <span class="fp3d-rp-state">${this.stateOf(st)}</span>
       ${target !== null
@@ -467,7 +503,7 @@ export class Fp3dRoomPanel extends LitElement {
     const na = isUnavailable(st) || st.state === "off";
     const title = [a.media_title, a.media_artist].filter((x) => typeof x === "string" && x).join(" · ");
     return html`<div class="fp3d-rp-row">
-      <span class="fp3d-rp-icon ${st.state === "playing" ? "fp3d-rp-on" : ""}">${icon("media")}</span>
+      <span class="fp3d-rp-icon ${st.state === "playing" ? "fp3d-rp-on" : ""}">${this.rowIcon("media", st.entity_id)}</span>
       ${this.nameButton(id)}
       <span class="fp3d-rp-state">${this.stateOf(st, this.stateLabel(st.state))}</span>
       ${title ? html`<p class="fp3d-rp-media fp3d-rp-wide">${title}</p>` : nothing}
@@ -503,7 +539,7 @@ export class Fp3dRoomPanel extends LitElement {
     const on = kind === "lock" ? st.state === "unlocked" || st.state === "open" : st.state === "on";
     const act = () => (kind === "lock" ? this.call("lock", on ? "lock" : "unlock", { entity_id: id }) : this.call(domain, "toggle", { entity_id: id }));
     return html`<div class="fp3d-rp-row">
-      <span class="fp3d-rp-icon ${on ? "fp3d-rp-on" : ""}">${icon(kind)}</span>
+      <span class="fp3d-rp-icon ${on ? "fp3d-rp-on" : ""}">${this.rowIcon(kind, id)}</span>
       ${this.nameButton(id)}
       <span class="fp3d-rp-state">${this.stateOf(st)}</span>
       ${this.toggle(st, on, act)}
@@ -533,7 +569,7 @@ export class Fp3dRoomPanel extends LitElement {
     const kind = kindOf(st.entity_id)!;
     const warn = kind === "binary" && st.state === "on";
     return html`<div class="fp3d-rp-row">
-      <span class="fp3d-rp-icon ${warn ? "fp3d-rp-on" : ""}">${icon(kind)}</span>
+      <span class="fp3d-rp-icon ${warn ? "fp3d-rp-on" : ""}">${this.rowIcon(kind, st.entity_id)}</span>
       ${this.nameButton(st.entity_id)}
       <span class="fp3d-rp-state">${this.stateOf(st)}</span>
     </div>`;
@@ -556,6 +592,7 @@ export class Fp3dRoomPanel extends LitElement {
         display: flex;
         flex-direction: column;
         max-height: 100%;
+        min-height: 0;
         background: var(--fp3d-chrome-solid);
         border: 1px solid var(--fp3d-line);
         border-radius: 18px;
@@ -637,6 +674,32 @@ export class Fp3dRoomPanel extends LitElement {
         background: rgba(255, 255, 255, 0.06);
         color: var(--fp3d-text);
         cursor: pointer;
+      }
+      .fp3d-rp-fold {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        min-height: 40px;
+        padding: 6px 14px;
+        border: none;
+        border-bottom: 1px solid var(--fp3d-line);
+        background: rgba(255, 255, 255, 0.04);
+        color: var(--fp3d-text);
+        font: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      :host([compact]) .fp3d-rp-fold {
+        border-bottom: none;
+      }
+      :host([compact]) .fp3d-rp-body {
+        display: none;
+      }
+      .fp3d-rp-walk {
+        margin-right: 6px;
+        color: #37e0ff;
       }
       .fp3d-rp-body {
         overflow-y: auto;

@@ -269,6 +269,59 @@ export function pushLoft(buf: GeoBuffer, lo: Vec2[], hi: Vec2[], y0: number, y1:
 }
 
 /**
+ * A prism lying in any direction: the flat polygon `face` (world points, any order of turn) pushed along `dir`. A
+ * winder's wedge (pushed up), a stringer's side view or a sloped handrail (pushed across): one piece instead of
+ * layers of boxes. Faces are lit like the boxes' sides by where they look; those looking up take `top`.
+ */
+export function pushSlab(buf: GeoBuffer, face: [number, number, number][], dir: [number, number, number], side: number, top: number): void {
+  const n = face.length;
+  const len = Math.hypot(dir[0], dir[1], dir[2]);
+  if (n < 3 || len < 1e-5) return;
+  const sub = (a: number[], b: number[]) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const cross = (a: number[], b: number[]) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  // a basis of the face's plane: u × v points against dir, the outside of the first face
+  const dh = dir.map((v) => v / len);
+  const u0 = sub(face[1], face[0]);
+  const ul = Math.hypot(u0[0], u0[1], u0[2]) || 1;
+  const u = u0.map((v) => v / ul);
+  const v = cross(u, dh);
+  const flat: Vec2[] = face.map((p) => [dot(sub(p, face[0]), u), dot(sub(p, face[0]), v)]);
+  // counter-clockwise in (u, v) from here on
+  if (ringArea(flat) < 0) {
+    face = [...face].reverse();
+    flat.reverse();
+  }
+  const topC = new Color(top);
+  const k = (y: number) => 0.5 + 0.5 * Math.min(1, Math.max(0, y / 1.6));
+  const tint = (nrm: number[], y: number): Color => {
+    const l = Math.hypot(nrm[0], nrm[1], nrm[2]) || 1;
+    const ny = nrm[1] / l;
+    if (ny < -0.7) return shade(side, 0.55);
+    const hl = Math.hypot(nrm[0], nrm[2]);
+    const facing = hl > 1e-6 ? ((nrm[0] / hl) * LIGHT[0] + (nrm[2] / hl) * LIGHT[1] + 1) / 2 : 0.5;
+    return shade(side, k(y) * (0.8 + 0.28 * facing)).lerp(topC, Math.max(0, ny));
+  };
+  const far = face.map((p) => [p[0] + dir[0], p[1] + dir[1], p[2] + dir[2]]);
+  const put = (a: number[], b: number[], c: number[]) => {
+    const nrm = cross(sub(b, a), sub(c, a));
+    buf.tri(a, b, c, tint(nrm, a[1]), tint(nrm, b[1]), tint(nrm, c[1]));
+  };
+  for (const [i, j, l] of triangulate(flat)) {
+    // (the triangulation keeps no turn: each triangle is turned so the first face looks out, against dir)
+    const ccwTri = (flat[j][0] - flat[i][0]) * (flat[l][1] - flat[i][1]) - (flat[j][1] - flat[i][1]) * (flat[l][0] - flat[i][0]) > 0;
+    const [a, b, c] = ccwTri ? [i, j, l] : [i, l, j];
+    put(face[a], face[b], face[c]);
+    put(far[a], far[c], far[b]);
+  }
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    put(face[i], far[j], face[j]);
+    put(face[i], far[i], far[j]);
+  }
+}
+
+/**
  * A cylinder lying along the x or z axis (wheels, rollers, pipes): `at` maps the along-axis value
  * and the across value to world (x, z); `c` is the across-centre, `cy` the centre height.
  */
@@ -324,7 +377,22 @@ export function pushPrism(
   y1: number | ((x: number, z: number) => number),
   side: number,
   top: number,
-  opts: { aoFrom?: number; fold?: number; topFold?: number; bottom?: boolean; topFace?: boolean; holes?: Vec2[][]; skipSide?: (a: Vec2, b: Vec2) => boolean } = {},
+  opts: {
+    aoFrom?: number;
+    fold?: number;
+    topFold?: number;
+    bottom?: boolean;
+    topFace?: boolean;
+    holes?: Vec2[][];
+    skipSide?: (a: Vec2, b: Vec2) => boolean;
+    /**
+     * Only these height bands of a side are drawn, each clipped to the prism (the rest lies against a neighbouring
+     * solid); null draws the side whole.
+     */
+    sideBands?: (a: Vec2, b: Vec2) => [number, number][] | null;
+    /** An own colour for one side (a wall colour): given the side's corners and its outward unit normal in the plan. */
+    sideColor?: (a: Vec2, b: Vec2, nx: number, nz: number) => number | null;
+  } = {},
 ): void {
   // a top that follows a height function (a wall ending under a roof slope): planar for a wall piece
   // within one roof plane, so the top quad and the vertical sides stay flat
@@ -355,22 +423,41 @@ export function pushPrism(
       buf.tri([a[0], y0, a[1]], [b[0], y0, b[1]], [c[0], y0, c[1]], botC, botC, botC, undefined, fold);
     }
   }
-  for (const ring of [poly, ...holes]) for (let i = 0; i < ring.length; i++) {
-    const a = ring[i];
-    const b = ring[(i + 1) % ring.length];
-    const dx = b[0] - a[0];
-    const dz = b[1] - a[1];
-    const l = Math.hypot(dx, dz);
-    if (l < 1e-6 || opts.skipSide?.(a, b)) continue;
-    const facing = ((dz / l) * LIGHT[0] - (dx / l) * LIGHT[1] + 1) / 2;
-    const dir = 0.8 + 0.28 * facing;
-    const ya = topY(a);
-    const yb = topY(b);
-    const lo = shade(side, k(y0) * dir);
-    const hiA = shade(side, k(ya) * dir);
-    const hiB = shade(side, k(yb) * dir);
-    buf.tri([a[0], y0, a[1]], [a[0], ya, a[1]], [b[0], yb, b[1]], lo, hiA, hiB, undefined, fold);
-    buf.tri([a[0], y0, a[1]], [b[0], yb, b[1]], [b[0], y0, b[1]], lo, hiB, lo, undefined, fold);
+  for (const ring of [poly, ...holes]) {
+    // the outward side of a counter-clockwise ring (x, z) lies at (dz, −dx); a clockwise one the other way
+    const ccw = !opts.sideColor || ringArea(ring) > 0;
+    for (let i = 0; i < ring.length; i++) {
+      const a = ring[i];
+      const b = ring[(i + 1) % ring.length];
+      const dx = b[0] - a[0];
+      const dz = b[1] - a[1];
+      const l = Math.hypot(dx, dz);
+      if (l < 1e-6 || opts.skipSide?.(a, b)) continue;
+      const facing = ((dz / l) * LIGHT[0] - (dx / l) * LIGHT[1] + 1) / 2;
+      const dir = 0.8 + 0.28 * facing;
+      const ya = topY(a);
+      const yb = topY(b);
+      const own = opts.sideColor ? opts.sideColor(a, b, (ccw ? dz : -dz) / l, (ccw ? -dx : dx) / l) : null;
+      const col = own ?? side;
+      const face = (u: number, va: number, vb: number) => {
+        const lo = shade(col, k(u) * dir);
+        const hiA = shade(col, k(va) * dir);
+        const hiB = shade(col, k(vb) * dir);
+        buf.tri([a[0], u, a[1]], [a[0], va, a[1]], [b[0], vb, b[1]], lo, hiA, hiB, undefined, fold);
+        buf.tri([a[0], u, a[1]], [b[0], vb, b[1]], [b[0], u, b[1]], lo, hiB, lo, undefined, fold);
+      };
+      const bands = opts.sideBands?.(a, b);
+      if (!bands) {
+        face(y0, ya, yb);
+        continue;
+      }
+      for (const [u0, v] of bands) {
+        const u = Math.max(u0, y0);
+        const va = Math.max(u, Math.min(v, ya));
+        const vb = Math.max(u, Math.min(v, yb));
+        if (Math.max(va, vb) - u > 1e-4) face(u, va, vb);
+      }
+    }
   }
 }
 
