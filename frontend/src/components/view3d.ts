@@ -19,7 +19,7 @@ import { carState, type CarState, heatSensorOn, roomClimateValue,
   openingState,
   TOGGLE_KINDS,
   type FurnitureLinks,
-  type OpeningEntities, awningStates, confirmEntities, fridgeDoors, hasScreen, pictureRuleMatches,
+  type OpeningEntities, awningStates, confirmEntities, fridgeDoors, hasScreen,
   fromCelsius,
   tempUnit,
   robotRoomAcross,
@@ -44,6 +44,7 @@ import { carState, type CarState, heatSensorOn, roomClimateValue,
   displayOn,
   meteredSwitch,
   waterHeating,
+  sensesPresence,
 } from "../devices.ts";
 import type { NowInput, NowTarget } from "../now.ts";
 import { roomTiles } from "../room-bar.ts";
@@ -122,7 +123,7 @@ import { roomsOnly, shownRoomIds } from "../rooms-filter.ts";
 import { formatNumber, translate, type I18nKey } from "../i18n.ts";
 import { furnitureShown, showIfSignature } from "../show-if.ts";
 import { fireworkNow, lawnSnow, loadSnowHistory, roofLightsOn, snowLevel, winterOf } from "../winter.ts";
-import { getPacks, isPackCooktop, isPackHeater, isPackType, isRobotVacuum, mountBase, packItem, packRobotCentre, packMotion, packName, packSpinAxis, packsVersion, setPlanItems } from "../packs.ts";
+import { EXTRA_SHAPES, getPacks, isPackCooktop, isPackHeater, isPackType, isRobotVacuum, mountBase, packItem, packRobotCentre, packMotion, packName, packSpinAxis, packsVersion, setPlanItems } from "../packs.ts";
 import { parkedVehicle, PRESENT_STATES, parkedVehicles, vehicleFurniture } from "../parking.ts";
 import { TRAIL_ICON, TRAIL_WINDOW_MS, trailEvents, trailPoints, trailSources, trailTime, type HistoryRow } from "../trail.ts";
 import { limitEffects, weatherEntity, weatherState } from "../weather.ts";
@@ -130,10 +131,12 @@ import { SHOW_PRESENCE } from "../flags.ts";
 import { hasFeature, manualUrl, projectionOn, released, shopUrl, type Feature } from "../features.ts";
 import { searchIndex, searchItems, type SearchItem } from "../search.ts";
 import type { Shown } from "../voice/targets.ts";
-import { anyModule, moduleAlerts, moduleCards, moduleMenuSheets, modulePools, moduleRoomSheets, moduleScene, moduleSettings, modulesWithSettings, moduleVoice, moduleWatched, modulePopups, syncModules, type ModuleCard, type ModuleField, type ModuleHost, type ModuleSheet, type PlanCamera, type PopupSection, type ScenePiece, type SpokenAlert, type SpokenCar, type SpokenDevice, type SpokenOpening, type VoiceAnswer } from "../modules.ts";
+import { guardedScreensLive, type ScreensLive } from "../screens-live.ts";
+import { anyModule, moduleAlerts, moduleScreensLive, moduleCards, moduleMenuSheets, modulePools, moduleRoomSheets, moduleScene, moduleSettings, modulesWithSettings, moduleVoice, moduleWatched, modulePopups, syncModules, type ModuleCard, type ModuleField, type ModuleHost, type ModuleSheet, type PlanCamera, type PopupSection, type ScenePiece, type SpokenAlert, type SpokenCar, type SpokenDevice, type SpokenOpening, type VoiceAnswer } from "../modules.ts";
 import { lineFlows, majorOnly, markerEmoji, markerPath, sparkPoints } from "../module-scene.ts";
-import { freeOpeningTurned, generateWalls, openingHost, placeWallPlate, pointOnRoomEdge, type Wall } from "../geometry/walls.ts";
+import { freeOpeningTurned, generateWalls, openingHost, openingLeadsOutside, placeWallPlate, pointOnRoomEdge, type Wall } from "../geometry/walls.ts";
 import { signedArea } from "../model.ts";
+import { deviceAction, switchesSomething, type DeviceActions, type DeviceGesture } from "../device-actions.ts";
 import { OSM_COPYRIGHT } from "../surroundings.ts";
 import { coverPositionable, lightAbilities } from "./quick-menu.ts";
 import "./quick-menu.ts";
@@ -265,6 +268,18 @@ async function chime(): Promise<void> {
 }
 
 /** The size of the room names in 3D: the house's setting, between half and double (1 = as before). */
+/** A failing "Bildschirme live" module is reported once per page, not on every redraw. */
+let screensModuleWarned = false;
+/** "Bildschirme live" (Pro), null without it: a module's when one brings it (guarded, the core's own answers for it when it fails), else the core's own. */
+function screensLive(): ScreensLive | null {
+  if (!hasFeature("screens")) return null;
+  return guardedScreensLive(moduleScreensLive(), (err) => {
+    if (screensModuleWarned) return;
+    screensModuleWarned = true;
+    console.warn("NeonPlan 3D: the screens module failed, the built-in screens take over", err);
+  });
+}
+
 function roomScale(b: Building | null | undefined): number {
   const v = b?.settings.label_scale;
   return typeof v === "number" && Number.isFinite(v) ? Math.min(2, Math.max(0.5, v)) : 1;
@@ -360,6 +375,7 @@ export class Fp3dView3d extends LitElement {
     _armed: { state: true },
     central: { attribute: false },
     buttons: { attribute: false },
+    deviceActions: { attribute: false },
     _thumbs: { state: true },
     _cardsQuiet: { state: true },
     floorThumbs: { attribute: false },
@@ -735,6 +751,8 @@ export class Fp3dView3d extends LitElement {
   private walkRoomPts: [number, number][] | null = null;
   /** Own buttons from the card's YAML (replace the house's buttons when set). */
   declare buttons: CustomButton[] | null;
+  /** Own tap and long-press actions per device from the card's YAML (`device_actions`, by entity id; #1227). */
+  declare deviceActions: Record<string, DeviceActions> | null;
   private swipeSent = 0;
   /** The farthest the finger went in the running swipe, in pixels. */
   private swipeFar = 0;
@@ -759,6 +777,8 @@ export class Fp3dView3d extends LitElement {
   private dayEvents: DayEvent[] = [];
   private pickupKey = "";
   private householdTimer: ReturnType<typeof setInterval> | undefined;
+  /** Looks again when an appliance that stopped a moment ago may count as finished (no state changes by then). */
+  private finishedTimer: ReturnType<typeof setTimeout> | undefined;
   /** Haushalt Pro: small holograms – bins that go out today or tomorrow, post, a thirsty plant (set by the furniture pass). */
   private binHolos: HouseholdTag[] = [];
   /** Haushalt Pro: appliances that ended their program while the page is open ("finished" until the door opens). */
@@ -781,6 +801,8 @@ export class Fp3dView3d extends LitElement {
   private directorBack: { floorId: string | null; roomId: string | null; view: ReturnType<FloorplanViewer["getView"]> } | null = null;
   /** Haushalt Pro: looks again when an open fridge door reaches its limit. */
   private fridgeTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Modules: looks again once a minute while a window stands open (see watchOpen). */
+  private openTimer: ReturnType<typeof setInterval> | undefined;
   /** Tablet level: measured values alone are shown at most every SENSOR_SYNC_MS (the pending sync, the last one). */
   private sensorTimer: ReturnType<typeof setTimeout> | undefined;
   /** Winter: a look once a minute (night falls, the snow melts, midnight on New Year's Eve). */
@@ -874,6 +896,7 @@ export class Fp3dView3d extends LitElement {
     this.ghostOn = true;
     this._walk = false;
     this.buttons = null;
+    this.deviceActions = null;
     this._thumbs = [];
     this._cardsQuiet = false;
     this.floorThumbs = true;
@@ -1019,7 +1042,10 @@ export class Fp3dView3d extends LitElement {
     this.holoTimer = undefined;
     clearInterval(this.householdTimer);
     this.householdTimer = undefined;
+    clearTimeout(this.finishedTimer);
+    this.finishedTimer = undefined;
     clearTimeout(this.fridgeTimer);
+    this.watchOpen(false);
     clearTimeout(this.sensorTimer);
     this.sensorTimer = undefined;
     clearTimeout(this.directorTimer);
@@ -1118,6 +1144,10 @@ export class Fp3dView3d extends LitElement {
         onStats: (s) => {
           if (this.showStats) this._stats = s;
           recordFrame(s);
+        },
+        onLevel: (low) => {
+          this._low = low;
+          this.replay?.setQuality(this.quality, low);
         },
       });
       this.viewer.setWallMode(this.wallMode);
@@ -1311,6 +1341,19 @@ export class Fp3dView3d extends LitElement {
     if (changed.has("building")) this.findIndex = null;
   }
 
+  /**
+   * A module warns about a window only after it stood open for some minutes. Nothing changes in Home Assistant at
+   * that moment, so while a window is open the warnings are looked at once a minute – otherwise the warning came
+   * with the next state change of any device, minutes late or not before the window was shut again.
+   */
+  private watchOpen(on: boolean): void {
+    if (on && !this.openTimer) this.openTimer = setInterval(() => this.syncDevices(false, true), 60_000);
+    else if (!on && this.openTimer) {
+      clearInterval(this.openTimer);
+      this.openTimer = undefined;
+    }
+  }
+
   /** Winter: what comes with the time of day and the year is looked at once a minute while the pack is there. */
   private watchWinter(on: boolean): void {
     if (on && !this.winterTimer) this.winterTimer = setInterval(() => this.syncDevices(false, true), 60_000);
@@ -1408,7 +1451,7 @@ export class Fp3dView3d extends LitElement {
     const summary = energySummary(hass, b, consumers, deviceSensors(b, (f) => this.furnitureLinks?.get(f.id)?.power ?? null));
     // a placed power sensor shows its value as state text already, so only devices get a watt badge
     const byDevice = new Map(consumers.filter((c) => c.id !== c.powerEntity).map((c) => [c.id, c.power]));
-    this.confirmSet = confirmEntities(hass, b.floors);
+    this.confirmSet = confirmEntities(hass, b.floors, b.settings.roof?.windows);
     const trail = this.trail ? this.trailNow(hass, b) : [];
     const detections = hasFeature("camera_cockpit") && !this.dimmed ? this.detectionPins(hass, deviceMarkers) : [];
     this.detecting = detections.length > 0;
@@ -1430,7 +1473,7 @@ export class Fp3dView3d extends LitElement {
         // (only while the cards show at all: else the pin stays – it vanished with no card in its place)
         const carded = this.cardsOn() && ((hasFeature("sound") && this.mediaCardUp(hass, m.id)) || (hasFeature("auto_pro") && !!m.furnitureId && carSpots.has(m.furnitureId)));
         // a lock at its door asks for its text itself (full): the symbol mode does not take that away
-        return { ...marker, pin: this.showPin(marker) && !carded, full: m.show === "always" || m.full === true, caption };
+        return { ...marker, pin: this.showPin(marker) && !carded, full: m.show === "always" || m.full === true, caption, sense: sensesPresence(hass.states[m.id]) };
       }),
       // Energie Pro: the street end of the grid cable carries a pin with what comes in or goes out
       ...(pro && (this.flows ?? this._flows) && !this.dimmed && summary.grid !== null ? [this.gridPin(hass, b, summary.grid)] : []).filter((m): m is NonNullable<typeof m> => !!m),
@@ -1475,6 +1518,8 @@ export class Fp3dView3d extends LitElement {
     const own = this.alertSrc ? findAlerts(hass, b, this.alertSrc, this.openingLinks!) : [];
     const fromModules = this.alerts && anyModule() ? moduleAlerts(this.sceneHost(hass, b)).map((a) => ({ kind: a.kind, entity: a.entity, roomId: a.roomId, floorId: a.floorId, text: a.text, color: a.color, quiet: !a.roomId })) : [];
     this.setAlerts([...own, ...fromModules]);
+    const somethingOpen = () => [...openingStates.values(), ...roofWindows.values()].some((o) => o.open > 0 || o.tilt > 0);
+    this.watchOpen(this.alerts && anyModule() && !this.replay && somethingOpen());
     // Haushalt Pro: an open fridge door warns once it stood open too long – look again at that moment
     clearTimeout(this.fridgeTimer);
     const fridgeWait = hasFeature("household") && !this.replay ? nextFridgeCheck(b.floors.flatMap((f) => f.furniture), hass) : null;
@@ -3092,6 +3137,8 @@ export class Fp3dView3d extends LitElement {
     const consumers: Consumer[] = [];
     const screens = new Map<string, ScreenState>();
     const targets = new Map<string, string>();
+    // "Bildschirme live" (Pro): a module's when it brings it, else the core's own
+    const liveScreens = screensLive();
     // devices placed on their own keep their pin; two pieces of furniture on one entity (a copy) each get theirs, like lamps (#688)
     const placed = new Set(taken);
     // Haushalt Pro: what is due now, for the glass card
@@ -3236,6 +3283,12 @@ export class Fp3dView3d extends LitElement {
           const doors = doorsOf(f);
           const opened = (t: number) => doors.some((d) => { const ds = hass.states[d]; return !!ds?.last_changed && Date.parse(ds.last_changed) > t; });
           const remembered = this.finished.update(f.id, busy, opened);
+          const wait = this.finished.waiting();
+          if (wait !== null && !this.finishedTimer)
+            this.finishedTimer = setTimeout(() => {
+              this.finishedTimer = undefined;
+              if (this.isConnected) this.syncDevices(false, true);
+            }, wait + 500);
           const name = f.name || (link.entity ? entityName(hass, link.entity) : furnitureName(hass, f.type));
           if (busy) {
             // running by its time left alone: it glows like one that draws power
@@ -3298,17 +3351,17 @@ export class Fp3dView3d extends LitElement {
         }
         // a roll-down screen driven by a cover moves (pushPackMotion) instead of lighting up while it is "open" (#511)
         if (st && hasScreen(f.type) && !isPackCooktop(f.type) && !(packMotion(f.type) && kindOf(st.entity_id) === "cover")) {
-          // without the "screens" feature a screen is only lit or dark: no app colour, no picture
-          const live = hasFeature("screens");
           // a light (an aquarium, a lit panel) glows in its own colour, other entities in the neon cyan
           const lit = kindOf(st.entity_id) === "light" ? lightGlow(st) : null;
           // many TV integrations (Samsung, LG) only report "on", never "playing": on is lit, dimmed; an idle player
           // (Music Assistant with nothing queued) is dark (#1417)
           const media = kindOf(st.entity_id) === "media";
+          // without the "screens" feature a screen is only lit or dark: no app colour, no picture
+          const live = media && mediaScreenLit(st) ? (liveScreens?.mediaScreen(st) ?? null) : null;
           const color = media
             ? mediaScreenLit(st)
               ? live
-                ? appColor(st)
+                ? live.color
                 : ([0.22, 0.88, 1] as [number, number, number])
               : null
             : lit
@@ -3317,7 +3370,7 @@ export class Fp3dView3d extends LitElement {
                 displayOn(st, metered, running)
                 ? ([0.22, 0.88, 1] as [number, number, number])
                 : null;
-          const picture = live && kindOf(st.entity_id) === "media" ? ((st.attributes.entity_picture as string | undefined) ?? null) : null;
+          const picture = live?.picture ?? null;
           if (color) screens.set(f.id, { color, level: st.state === "playing" ? 1 : 0.6, picture, ring: ringed && hasFeature("sound") && st.state === "playing" });
         }
         // a pack's towel radiator on a switch or thermostat alone (no "state from"): it glows warm on the wall behind
@@ -3401,13 +3454,13 @@ export class Fp3dView3d extends LitElement {
     // picture rules: the first rule whose entity is in its state puts its picture on the screen (a Pro feature)
     this.cameraScreens = 0;
     const fridges = fridgeDoors(hass, b.floors);
-    const rulesOn = hasFeature("screens");
+    const rulesOn = screensLive();
     for (const floor of b.floors) {
       for (const f of floor.furniture) {
         if (!rulesOn || !f.pictures?.length || !hasScreen(f.type)) continue;
         // a fridge's screen sits on its right door: no picture while that door stands open
         if (f.type === "fridge_smart" && fridges.get(f.id)?.right) continue;
-        const rule = f.pictures.find((r) => pictureRuleMatches(hass, r));
+        const rule = rulesOn.pictureRule(hass, f.pictures);
         if (!rule) continue;
         const picture = this.pictureUrl(rule.image);
         const bg: [number, number, number] = f.screen_bg === "white" ? [0.92, 0.94, 1] : [0.08, 0.08, 0.1];
@@ -4211,6 +4264,7 @@ export class Fp3dView3d extends LitElement {
       else this.onDeviceTap(entityId, x, y);
       return;
     }
+    if (this.ownDeviceAction(entityId, "hold")) return;
     if (this.ro) {
       this.onDeviceTap(entityId, x, y);
       return;
@@ -4248,7 +4302,8 @@ export class Fp3dView3d extends LitElement {
         return true;
       }
       if (kind === "cover" && coverPositionable(st)) {
-        const pos = st.attributes.current_position as number;
+        // a cover between two steps reports fractions; the bubble shows whole per cent
+        const pos = Math.round(st.attributes.current_position as number);
         this._swipe = { entity: entityId, kind: "cover", start: pos, value: pos, x, y };
         this.swipeFar = 0;
         return true;
@@ -4437,11 +4492,12 @@ export class Fp3dView3d extends LitElement {
     this.petsLoading = true;
     try {
       const [fun, mod] = await Promise.all([loadFun(), load3d()]);
+      const walk = await mod.loadWalk();
       if (!this.viewer || this.pets) return;
       this.petsFor = this.building;
       this.pets = fun.startPets({
         lib: mod.funLib,
-        FloorMap: mod.FloorMap,
+        FloorMap: walk.FloorMap,
         viewer: this.viewer as never,
         building: this.building!,
         pets: this.building?.settings.pets?.on !== false && this.petsOn !== false ? (this.building?.settings.pets?.list ?? []) : [],
@@ -4512,7 +4568,7 @@ export class Fp3dView3d extends LitElement {
     const byRoom = roomId ? withRooms.find((f) => f.rooms.some((r) => r.id === roomId)) : undefined;
     const floor = byRoom ?? withRooms.find((f) => f.id === this.floorId) ?? [...withRooms].sort((x, y) => Math.abs(x.elevation) - Math.abs(y.elevation))[0];
     if (!floor) return;
-    const mod = await load3d();
+    const mod = await (await load3d()).loadWalk();
     this._walk = { room: null, hint: true };
     this.walkChanged(true);
     await this.updateComplete;
@@ -5374,8 +5430,11 @@ export class Fp3dView3d extends LitElement {
         const s = openingState(hass, e, o.type);
         const open = openingOpen(s, o.type);
         const tilted = !open && (s.tilt > 0.02 || s.tilt2 > 0.02);
+        // whether it leads outside: an inner door or a sliding door to the conservatory left the house "open" for the
+        // leave check and the window watch (#1440, #1439)
+        const exterior = openingLeadsOutside(this.floorWalls(floor), o, floor.rooms, floor.walls ?? []);
         for (const id of [e.contact, e.contact2, e.cover, e.tilt, e.tilt2]) {
-          if (id && id !== "none") out.push({ id: o.id, entity: id, kind, name: t(`opening_${o.type}`), room: rooms.get(o.room_id) ?? "", floorId: floor.id, roomId: o.room_id, open, tilted });
+          if (id && id !== "none") out.push({ id: o.id, entity: id, kind, name: t(`opening_${o.type}`), room: rooms.get(o.room_id) ?? "", floorId: floor.id, roomId: o.room_id, open, tilted, exterior });
         }
       }
     }
@@ -5397,7 +5456,7 @@ export class Fp3dView3d extends LitElement {
       const under = byArea ? null : roofWindowRoom(b, faces?.get(w.face), w);
       const floor = byArea?.floor ?? under?.floor ?? b.floors[b.floors.length - 1];
       const room = byArea?.room ?? (under ? floor?.rooms.find((r) => r.id === under.roomId) : undefined);
-      for (const id of ids) out.push({ id: w.id, entity: id, kind: "roof_window", name: w.name || t("roof_window"), room: room?.name ?? "", floorId: floor?.id ?? "", roomId: room?.id ?? null, open, tilted });
+      for (const id of ids) out.push({ id: w.id, entity: id, kind: "roof_window", name: w.name || t("roof_window"), room: room?.name ?? "", floorId: floor?.id ?? "", roomId: room?.id ?? null, open, tilted, exterior: true });
     }
     return out;
   }
@@ -5415,6 +5474,7 @@ export class Fp3dView3d extends LitElement {
     const host: ModuleHost = {
       api: 1,
       stage: 2,
+      shapes: EXTRA_SHAPES,
       hass: () => this.hass,
       building: () => this.building,
       language: () => hass.language || "en",
@@ -5663,6 +5723,18 @@ export class Fp3dView3d extends LitElement {
     const to = { ...b, floors: b.floors.map((f) => ({ ...f, furniture: f.furniture.filter(keep) })) };
     this.plainOf = { from: b, to };
     return to;
+  }
+
+  /** The windows modules put into the star menu (announce where someone is …): the phone view lists them under "More". */
+  menuSheets(): { id: string; icon: string; title: string }[] {
+    const hass = this.hass;
+    const b = this.building;
+    if (!hass || !b || this.ro || !anyModule()) return [];
+    return moduleMenuSheets(this.sceneHost(hass, b)).map((sh) => ({ id: sh.id, icon: sh.icon, title: sh.title }));
+  }
+
+  openMenuSheet(id: string): void {
+    this._sheet = { id, floorId: null, roomId: null };
   }
 
   openRoomSheet(roomId: string, id: string): void {
@@ -6456,6 +6528,22 @@ export class Fp3dView3d extends LitElement {
     if (floor && f) this.viewer?.focus(floor.id, f.x, f.z, mountBase(floor, f) + f.h * 0.6, `module:${m.id}`);
   }
 
+  /**
+   * The card's own action for a device and gesture (`device_actions`): true when it took the gesture ("none" too).
+   * Read only (a view-only card, the time travel) nothing is switched, so a service or DOM event leaves the default
+   * there; a device that asks before switching asks before its own service or DOM event too.
+   */
+  private ownDeviceAction(entityId: string, gesture: DeviceGesture): boolean {
+    const own = this.deviceActions ? deviceAction(this.deviceActions, entityId, gesture) : null;
+    if (!own || !this.hass) return false;
+    if (own.action === "none") return true;
+    const switches = switchesSomething(own);
+    if (switches && this.ro) return false;
+    if (switches && this.confirmSet.has(entityId) && !confirm(translate(this.hass, "confirm_switch", { name: entityName(this.hass, entityId) }))) return true;
+    runButton(this.hass, this, own);
+    return true;
+  }
+
   private onDeviceTap(entityId: string, x = 0, y = 0): void {
     // trail pins and lamps without a light are drawn, but nothing of Home Assistant stands behind them
     if (entityId.startsWith("trail:") || entityId.startsWith("lamp:")) return;
@@ -6493,6 +6581,7 @@ export class Fp3dView3d extends LitElement {
       else openMoreInfo(this, id);
       return;
     }
+    if (this.ownDeviceAction(entityId, "tap")) return;
     if (this.ro) {
       const b = this.building;
       const grid = b ? (b.energy.grid ?? deviceSensors(b, (f) => this.furnitureLinks?.get(f.id)?.power ?? null).grid) : null;
@@ -6654,6 +6743,7 @@ export class Fp3dView3d extends LitElement {
     this._through = null;
     this.viewer?.resetView();
   }
+
 
   private fire(type: string, detail: unknown): void {
     this.dispatchEvent(new CustomEvent(type, { detail, bubbles: true, composed: true }));
@@ -9436,6 +9526,52 @@ export class Fp3dView3d extends LitElement {
       }
       .fp3d-dev-on .fp3d-dev-text {
         color: #2a1a00;
+      }
+      /* a motion, occupancy or presence sensor is no lamp: while it senses someone, waves run out from its pin (#886) */
+      .fp3d-dev-sense.fp3d-dev-on {
+        color: var(--fp3d-text);
+        border-color: var(--fp3d-accent);
+        background: var(--fp3d-chrome);
+        box-shadow: none;
+      }
+      .fp3d-dev-sense.fp3d-dev-on .fp3d-dev-icon {
+        background: rgba(91, 124, 255, 0.14);
+        color: var(--fp3d-accent);
+      }
+      .fp3d-dev-sense.fp3d-dev-on .fp3d-dev-text {
+        color: var(--fp3d-text);
+      }
+      .fp3d-dev-sense.fp3d-dev-on::after {
+        content: "";
+        position: absolute;
+        inset: -1px;
+        border-radius: inherit;
+        border: 2px solid var(--fp3d-accent);
+        pointer-events: none;
+        animation: fp3d-sense-wave 1.6s ease-out infinite;
+      }
+      @keyframes fp3d-sense-wave {
+        from {
+          transform: scale(1);
+          opacity: 0.85;
+        }
+        to {
+          transform: scale(1.8);
+          opacity: 0;
+        }
+      }
+      /* the tablet level and reduced motion: a steady ring, no wave repainting every frame */
+      .fp3d-low .fp3d-dev-sense.fp3d-dev-on::after {
+        animation: none;
+        opacity: 0.6;
+        inset: -4px;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .fp3d-dev-sense.fp3d-dev-on::after {
+          animation: none;
+          opacity: 0.6;
+          inset: -4px;
+        }
       }
       .fp3d-dev-na {
         opacity: 0.45;

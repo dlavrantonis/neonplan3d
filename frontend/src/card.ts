@@ -16,11 +16,13 @@ import { controls, tokens } from "./styles.ts";
 import type { HomeAssistant } from "./types.ts";
 import { cardStartView, cardTemplate, effectiveConfig, screenUpright, type CardConfig, type CardControl } from "./card-config.ts";
 import { nightActive, viewOnlyHass } from "./kiosk.ts";
+import { panelIsSheet } from "./phone.ts";
 import { loadCardEditor } from "./load-card-editor.ts";
 import type { WallMode } from "./viewer/viewer3d.ts";
 import { hasFeature, released, type Feature } from "./features.ts";
 import { TimeTravel } from "./load-timetravel.ts";
 import type { HistorySpec } from "./timetravel/types.ts";
+import { carriedView, type CardView } from "./card-view.ts";
 import "./components/phone-shell.ts";
 import type { Fp3dPhoneShell, PhoneView } from "./components/phone-shell.ts";
 import type { NowMode } from "./components/now-list.ts";
@@ -49,6 +51,9 @@ function inSectionsGrid(el: Element): boolean {
   }
   return false;
 }
+
+/** The floor and room a card showed when it went away, per card YAML (see card-view.ts, #1386). */
+const keptViews = new Map<string, CardView>();
 
 export class Floorplan3dCard extends LitElement {
   static properties = {
@@ -110,6 +115,8 @@ export class Floorplan3dCard extends LitElement {
   /** The dashboard gives the card more room than its height (a sections grid cell: rows of 56 px plus their gaps). */
   private declare _stretch: boolean;
   private cellObserver: ResizeObserver | null = null;
+  /** The floor and room of the card this one took over from, applied once the plan is there (#1386). */
+  private carried: CardView | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private nightTimer: ReturnType<typeof setInterval> | undefined;
 
@@ -170,6 +177,17 @@ export class Floorplan3dCard extends LitElement {
   /** Home Assistant as the card's parts get it: with view_only, one that switches nothing. */
   private get shownHass(): HomeAssistant {
     return this._config?.view_only === true && this.hass ? viewOnlyHass(this.hass) : this.hass;
+  }
+
+  /**
+   * A module's window for the open room (an announcement into it). Where the room panel is a sheet at the bottom it
+   * would cover that window, so it gives way; the window keeps its room.
+   */
+  private openSheet(id: string): void {
+    if (!this._roomId) return;
+    this.view3d()?.openRoomSheet(this._roomId, id);
+    const box = this.getBoundingClientRect();
+    if (panelIsSheet(box.width, box.height)) this._roomId = null;
   }
 
   private view3d() {
@@ -253,6 +271,8 @@ export class Floorplan3dCard extends LitElement {
   connectedCallback(): void {
     super.connectedCallback();
     if (!this.preview) countView("card");
+    // a new card put up by a dashboard rebuild carries on where the card it replaces was (#1386)
+    if (!this.hasUpdated && !this.preview && this.yaml) this.carried = carriedView(keptViews, JSON.stringify(this.yaml), Date.now());
     document.addEventListener("fullscreenchange", this.onFullscreen);
     window.addEventListener("resize", this.onViewport);
     window.visualViewport?.addEventListener("resize", this.onViewport);
@@ -281,9 +301,15 @@ export class Floorplan3dCard extends LitElement {
     this.cellObserver?.disconnect();
     this.cellObserver = null;
     this.tt.stop();
-clearTimeout(this.cleanTimer);
-        clearTimeout(this.idleTimer);
+    clearTimeout(this.cleanTimer);
+    clearTimeout(this.idleTimer);
     clearInterval(this.nightTimer);
+    // remembered for a new card that may replace this one in a moment (a dashboard rebuild, #1386); a view carried over
+    // but not applied yet (the plan never came) is passed on as it was
+    if (!this.preview && this.yaml && this.hasUpdated) {
+      const view = this.carried ?? { floor: this._floorId, room: this._roomId };
+      keptViews.set(JSON.stringify(this.yaml), { floor: view.floor, room: view.room, at: Date.now() });
+    }
   }
 
   /**
@@ -388,6 +414,16 @@ clearTimeout(this.cleanTimer);
         this.appliedTemplate = key;
         this.applyConfig(effectiveConfig(this.yaml, this.data.building), this._config);
       }
+    }
+    // the card this one replaced: its floor and room, once the plan is there (and the template applied above)
+    const b = this.data.building;
+    if (this.carried && b) {
+      const { floor, room } = this.carried;
+      this.carried = null;
+      if (floor === null || floor === undefined || b.floors.some((f) => f.id === floor)) this._floorId = floor;
+      // a room closed on the old card stays closed (the configured start room is not opened again)
+      this._roomId = room && b.floors.some((f) => zonesOf(f).some((r) => r.id === room)) ? room : null;
+      this.roomApplied = true;
     }
     if (changed.has("hass") && this.hass) {
       this.data.setHass(this.hass);
@@ -560,6 +596,7 @@ clearTimeout(this.cleanTimer);
               .petsOn=${this._config?.pets !== false}
               .ghostOn=${this._config?.ghost !== false}
               .buttons=${this._config?.buttons?.map((b, i) => ({ id: `card_${i}`, ...b })) ?? null}
+              .deviceActions=${this._config?.device_actions ?? null}
               .heatMode=${heat}
               .theme=${this._config?.theme ?? "neon"}
               .zoomStyle=${this._config?.zoom_style ?? null}
@@ -670,9 +707,9 @@ clearTimeout(this.cleanTimer);
               .room=${b.floors.flatMap((f) => zonesOf(f)).find((r) => r.id === this._roomId) ?? null}
               .floor=${b.floors.find((f) => zonesOf(f).some((r) => r.id === this._roomId)) ?? null}
               .building=${b}
-              .confirmEntities=${confirmEntities(this.hass, b.floors)}
+              .confirmEntities=${confirmEntities(this.hass, b.floors, b.settings.roof?.windows)}
               .sheets=${this._roomId ? (this.view3d()?.roomSheets(this._roomId) ?? null) : null}
-              @sheet-open=${(e: CustomEvent<{ id: string }>) => this._roomId && this.view3d()?.openRoomSheet(this._roomId, e.detail.id)}
+              @sheet-open=${(e: CustomEvent<{ id: string }>) => this.openSheet(e.detail.id)}
               @close=${() => (this._roomId = null)}
             ></fp3d-room-panel>`
           : nothing}
@@ -688,7 +725,10 @@ clearTimeout(this.cleanTimer);
               .start=${c?.phone_start}
               .places=${c?.phone_places}
               @phone-link=${(e: CustomEvent<string>) => haNavigate(e.detail)}
-              .extras=${c?.dashboard ? [{ id: "dash", icon: "⌂", label: c.dashboard_label || c.dashboard }] : []}
+              .extras=${[
+                ...(c?.camera_wall ? [{ id: "cams", icon: "📷", label: t("cameras_short"), pressed: this._cameraWall }] : []),
+                ...(c?.dashboard ? [{ id: "dash", icon: "⌂", label: c.dashboard_label || c.dashboard }] : []),
+              ]}
               .watts=${(w: number) => formatPower(this.hass, w)}
               @phone-mode=${(e: CustomEvent<NowMode>) => (this._phoneMode = e.detail)}
               @phone-room=${(e: CustomEvent<{ floorId: string | null; roomId: string | null }>) => {
@@ -704,7 +744,10 @@ clearTimeout(this.cleanTimer);
                   // not remembered
                 }
               }}
-              @phone-more=${(e: CustomEvent<string>) => e.detail === "dash" && c?.dashboard && haNavigate(c.dashboard)}
+              @phone-more=${(e: CustomEvent<string>) => {
+                if (e.detail === "cams") this._cameraWall = !this._cameraWall;
+                else if (e.detail === "dash" && c?.dashboard) haNavigate(c.dashboard);
+              }}
             ></fp3d-phone-shell>`
           : nothing}
         ${bar && b
